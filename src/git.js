@@ -135,19 +135,18 @@ export function commitsBetween(root, from, to) {
   return { known: true, ancestor, subjects };
 }
 
-/** Files (tracked or new) whose modification time is after `ms`. */
-export function touchedAfter(project, ms) {
+/** The project's files (tracked or new) with their modification times: [{path, mtime}], or null. */
+export function modified(project) {
   let files;
   if (project.git) {
     const r = git(project.root, ['ls-files', '-z', '-c', '-o', '--exclude-standard']);
     if (!r.ok) return null;
     files = [...new Set(r.out.split('\0').filter(Boolean))];
   } else files = walk(project.root);
-  if (!files) return null;
-  return files.filter((f) => {
-    if (f === DIR || f.startsWith(DIR + '/')) return false;
-    try { const s = fs.statSync(path.join(project.root, f)); return s.isFile() && s.mtimeMs > ms; } catch { return false; }
-  }).map(slash);
+  return files && files.flatMap((f) => {
+    if (f === DIR || f.startsWith(DIR + '/')) return [];
+    try { const s = fs.statSync(path.join(project.root, f)); return s.isFile() ? [{ path: slash(f), mtime: s.mtimeMs }] : []; } catch { return []; }
+  });
 }
 
 /** Keeps the handoff folder out of git without touching the project's own .gitignore. */

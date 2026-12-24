@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { inside, list, norm, plain, plural, realOr, sha, slash, time } from './util.js';
 import { redact } from './redact.js';
-import { gitState, hashFiles, snapshot, statusWord, touchedAfter } from './git.js';
+import { gitState, hashFiles, modified, snapshot, statusWord } from './git.js';
 import { analyse, segments, testOutcome } from './commands.js';
 import { readerFor } from './readers/index.js';
 
@@ -93,9 +93,11 @@ export function build({ project, session, notes = [], problems = [], now = Date.
 
   // --- results of commands ---
   const commands = pick('command');
+  let mtimes;
   const changedAfter = (c) => {
     const at = events.indexOf(c), files = new Set(events.slice(at + 1).filter((e) => e.type === 'edit' && inside(root, realOr(e.file))).map((e) => relOf(e.file)));
-    const touched = touchedAfter(project, (c.ended ?? c.time) + 500);
+    mtimes ??= [modified(project)];
+    const touched = mtimes[0]?.filter((f) => f.mtime > (c.ended ?? c.time) + 500).map((f) => f.path);
     if (!touched) return null;
     for (const f of touched) files.add(f);
     return [...files].filter((f) => f !== '.lastleft' && !f.startsWith('.lastleft/')).sort();
@@ -139,7 +141,7 @@ export function build({ project, session, notes = [], problems = [], now = Date.
   };
 }
 
-const NEXT = /^\W*(?:the\s+)?(?:next(?:\s+(?:steps?|up|i|we|is|comes))?\b|remaining\b|still (?:to do|left|open|needs?)|to do\b|todo\b|what(?:'s| is) left)|\b(?:next,? i(?:'ll| will|'m| need)|now i(?:'ll| will|'m going)|i(?:'ll| will) (?:now|next|then)|then i(?:'ll| will)|the next step|let me (?:now|next))\b/i;
+const NEXT = /^\W*(?:the\s+)?(?:next(?:\s+(?:steps?|up|i|we|is|comes))?\b|remaining\b|still (?:to do|left|open|needs?)|to do\b|todo\b|what(?:'s| is) left)|\b(?:next,? i(?:'ll| will|'m| need)|i(?:'ll| will|'m going to| am going to)|the next step|let me (?:now|next))\b/i;
 /** The latest passage where the agent itself says what comes next, quoted. Otherwise its last words, marked as such. */
 export function nextStep(events) {
   const says = events.filter((e) => e.type === 'say');

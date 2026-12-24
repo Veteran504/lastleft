@@ -1,0 +1,142 @@
+# lastleft
+
+Your AI usage runs out in the middle of a task. The agent can't write a handoff any more, and the next session starts blind, or trusts a summary that is no longer true.
+
+`lastleft` builds the handoff **without AI**, from git and the session the agent already saved on your disk. Every statement in it has a source. When you resume, **every statement is checked again**, and what changed comes first.
+
+```
+$ lastleft resume
+
+## Changed since the handoff: look at these again first
+
+- S8 slug.js: edited by the agent 2026-12-24 06:37; modified, not committed
+  Changed since: its content is different from the handoff; 0 of 1 lines from the agent's last edit are there now
+- S10 The last known test run passed 2026-12-24 06:37 (exit code 0): `npm test`
+  Changed since: unslug.js, unslug.test.js, slug.js changed after it ran, so this result may no longer be true; run it again
+
+## Can't be checked: treat as claims, not facts
+
+- S3 The agent's last stated next step:
+  > Next I'll write unslug.test.js with a test that checks every dash becomes a space.
+
+## What was asked, word for word
+...
+```
+
+That is from a real trial, shortened. A Claude Code session was stopped halfway through a four-step task, and one file was broken afterwards. A fresh session got only this briefing, repaired the file and finished the task.
+
+## Install
+
+You need [Node.js](https://nodejs.org) 22.13 or later, and git if you want the git facts. There are no other dependencies.
+
+```sh
+npm install -g github:Veteran504/lastleft
+```
+
+Or run it without installing: `npx github:Veteran504/lastleft rescue`
+
+## Use
+
+**When a session has stopped**, in the project's folder:
+
+```sh
+lastleft rescue
+```
+
+This writes `.lastleft/HANDOFF.md` (to read) and `.lastleft/handoff.json` (to check). The folder is kept out of git through `.git/info/exclude`, so your `.gitignore` isn't touched.
+
+**When you start again**, in any app:
+
+```sh
+lastleft resume
+```
+
+Paste the briefing into the new session, or tell the new agent: *"Run `lastleft resume` and carry on from there."*
+
+**While you still have usage**, you or the agent can add what no log can show:
+
+```sh
+lastleft save --goal "Move login to the new API" --dead-end "Cookies are blocked in the iframe" --next "Finish refreshToken()"
+```
+
+**To look at every statement:**
+
+```sh
+lastleft check            # nothing is run
+lastleft check --rerun    # shows the recorded test command, then runs it again
+```
+
+| Command | Does |
+|---|---|
+| `rescue` | Makes a handoff from git and the latest saved session of this folder |
+| `save` | The same for the session you are in, plus your notes |
+| `check` | Marks each statement **confirmed**, **changed since** or **can't be checked**, with the evidence |
+| `resume` | Checks, then prints a short briefing |
+
+`--session <id>` picks another session, `--json` prints JSON, and `lastleft --help` lists the rest. `check` ends with exit code 0 when nothing changed, 1 when something did and 2 when it could not run.
+
+## What it checks
+
+| Statement | Confirmed when |
+|---|---|
+| A file was edited | its content has the same fingerprint as at the handoff |
+| No other file changed | git (or the folder) shows no other difference since |
+| The tests passed or failed | no project file changed after that run |
+| A command failed and never succeeded later | no project file changed after it |
+| Branch, last commit, half-finished merge or rebase | git still says so |
+| You asked for something, a command was run | the record in the session log is still there, unchanged |
+| The next step, your notes | never: these are opinions, and are marked that way |
+
+It doesn't guess. `npm test | tail` hides the exit code of the tests, so unless the output has a summary line the result is called unknown. If the agent never said what comes next, the handoff says that and quotes its last words.
+
+## Supported apps
+
+| App | Reads | Tried with |
+|---|---|---|
+| Claude Code | `~/.claude/projects/**/*.jsonl` | real sessions on Windows |
+| OpenCode 2.x | `opencode.db`, tables `session_v2`, `session_message`, `session_part` | real sessions on Windows |
+| OpenCode 1.x | `opencode.db`, tables `session`, `message`, `part` | made-up data only |
+| Anything else | git alone | |
+
+Both formats are undocumented and can change. If one can't be read, you still get a handoff from git, and it says what is missing.
+
+The full path (stop, rescue, break a file, resume, finish in a fresh session) was tried by hand on Windows, from Claude Code to Claude Code and from Claude Code to OpenCode. The automated tests run on Windows, macOS and Linux with made-up sessions.
+
+## Privacy
+
+- No network, no AI, no telemetry.
+- Session data is opened read-only. OpenCode's database also holds sign-in details, so `lastleft` may only read the six tables named above. On Node versions that support it, SQLite itself refuses all others.
+- Likely passwords and keys are replaced by `[hidden]`. This works by pattern and can miss some, so read a handoff before you share it.
+- The handoff contains your own words and command output. It stays in `.lastleft/`.
+
+## Limits
+
+- Files that git ignores (`node_modules`, `.env`, build output) aren't watched, so a test result can be "confirmed" although one of those changed.
+- A changed file is only a reason to look again. Saving a file without changing it after a test run also counts, because the log can't tell the difference.
+- It lists the last 5 requests, up to 60 files and the last 8 other commands. Work done by subagents is seen through git, not through their logs.
+- If you rewound a Claude Code conversation, requests from the abandoned part can still be listed.
+
+## Similar tools
+
+Several good projects are close to this one:
+
+- [vhandoff](https://github.com/talenguyen/vhandoff) also checks a Claude Code or Codex session against git when you resume, and can do it from hooks. Choose it if you use Codex or want it automatic.
+- [sukamenev/baton](https://github.com/sukamenev/baton) hands the whole session log to another agent, for eight agents and across computers. Choose it to keep the full history.
+- [Kaseban/baton](https://github.com/Kaseban/baton) converts a session from one app's format to another's.
+- [blader/baton](https://github.com/blader/baton) is a skill with which the agent writes a careful handoff itself, before it stops.
+- [Saidran](https://github.com/vincentsch/saidran) and [handoff-verify](https://github.com/1solomonwakhungu/handoff-verify) check an agent's claims about its own work.
+- [Loom](https://github.com/nickthelegend/loom) gives several agents one shared memory.
+
+`lastleft` differs in keeping a small handoff file whose statements can each be checked again later, in tying test results to the files they ran on, and in reading OpenCode as well as Claude Code.
+
+## Develop
+
+```sh
+git clone https://github.com/Veteran504/lastleft.git
+cd lastleft
+npm test
+```
+
+Readers for other apps are welcome: see `src/readers/index.js` for the five functions one needs. Please never put real session content in a test.
+
+MIT licence.
