@@ -1,0 +1,13 @@
+{
+  "name": "lastleft",
+  "version": "0.1.0",
+  "description": "Rescue a coding session that ran out of AI usage: a handoff with evidence, checked again when work resumes. No AI, no network.",
+  "type": "module",
+  "bin": { "lastleft": "bin/lastleft.js" },
+  "files": ["bin", "src", "README.md", "LICENSE"],
+  "scripts": { "test": "node --test test/*.test.js" },
+  "engines": { "node": ">=22.13" },
+  "keywords": ["claude-code", "opencode", "handoff", "coding-agent", "cli", "git"],
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/Veteran504/lastleft.git" }
+}

@@ -1,0 +1,183 @@
+/** Reads OpenCode's local database. The database also holds sign-in details, so it is opened read-only
+ *  and only the tables below may ever be read; SQLite itself refuses everything else where Node supports it. */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { plain, sha } from '../util.js';
+
+export const app = 'opencode';
+export const label = 'OpenCode';
+export const TABLES = Object.freeze(['session_v2', 'session_message', 'session_part', 'session', 'message', 'part']);
+const TAIL = 16000;
+
+let sqlite;
+async function driver() {
+  if (sqlite !== undefined) return sqlite;
+  const emit = process.emitWarning;
+  process.emitWarning = (w, ...a) => (/SQLite/.test(String(w?.message ?? w)) ? undefined : emit.call(process, w, ...a));
+  try { sqlite = await import('node:sqlite'); } catch { sqlite = null; } finally { process.emitWarning = emit; }
+  return sqlite;
+}
+/** Loads the database driver. Returns false when this Node has none. */
+export const ready = async () => Boolean(await driver());
+
+export const home = (env) => path.join(env.XDG_DATA_HOME || path.join(env.LASTLEFT_HOME || os.homedir(), '.local', 'share'), 'opencode');
+export const currentId = (env) => env.OPENCODE_SESSION_ID || null;
+const databases = (env) => {
+  try { return fs.readdirSync(home(env)).filter((f) => /^opencode(?:-[\w.]+)?\.db$/.test(f)).map((f) => path.join(home(env), f)); } catch { return []; }
+};
+
+export class Database {
+  constructor(file) {
+    // Without a WAL file nothing is waiting to be merged, and "immutable" keeps SQLite from creating side files.
+    let live = false;
+    try { live = fs.statSync(`${file}-wal`).size > 0; } catch { /* no WAL */ }
+    const url = pathToFileURL(file);
+    if (!live) url.searchParams.set('immutable', '1');
+    this.db = new sqlite.DatabaseSync(live ? file : url, { readOnly: true, timeout: 5000 });
+    const k = sqlite.constants;
+    if (this.db.setAuthorizer && k?.SQLITE_READ !== undefined) {
+      this.db.setAuthorizer((action, table) => (action === k.SQLITE_SELECT || action === k.SQLITE_FUNCTION || (action === k.SQLITE_READ && TABLES.includes(table)) ? k.SQLITE_OK : k.SQLITE_DENY));
+    }
+  }
+  /** The only way this file talks to the database: whole rows of one listed table, matched on plain columns. */
+  rows(table, where = {}, order = []) {
+    if (!TABLES.includes(table)) throw new Error(`lastleft does not read the table "${table}"`);
+    const cols = Object.keys(where);
+    if (![...cols, ...order].every((c) => /^[a-z_]+$/.test(c))) throw new Error('bad column name');
+    const sql = `SELECT * FROM ${table}${cols.length ? ` WHERE ${cols.map((c) => `${c} = ?`).join(' AND ')}` : ''}${order.length ? ` ORDER BY ${order.join(', ')}` : ''}`;
+    let st;
+    try { st = this.db.prepare(sql); } catch (e) { if (/no such (?:table|column)/.test(e.message)) return null; throw e; }
+    return st.all(...cols.map((c) => where[c]));
+  }
+  close() { this.db.close(); }
+}
+const using = (file, fn) => { const db = new Database(file); try { return fn(db); } finally { db.close(); } };
+const json = (s) => { try { const v = JSON.parse(s); return v && typeof v === 'object' ? v : null; } catch { return null; } };
+
+export function find({ accepts, env, problems = [] }) {
+  if (!sqlite) { if (databases(env).length) problems.push('OpenCode sessions were not read: this Node version has no built-in SQLite'); return []; }
+  const out = [];
+  for (const file of databases(env)) {
+    try {
+      using(file, (db) => {
+        let any = false;
+        for (const table of ['session_v2', 'session']) {
+          for (const r of db.rows(table) ?? []) {
+            any = true;
+            if (r.parent_id || typeof r.directory !== 'string' || !accepts(r.directory)) continue;
+            out.push({ app, id: r.id, cwd: r.directory, updated: Number(r.time_updated) || 0, file, table });
+          }
+        }
+        if (!any && db.rows('session_v2') === null && db.rows('session') === null) problems.push("OpenCode's database has no session table this version knows; its format may have changed");
+      });
+    } catch (e) { problems.push(`OpenCode's database could not be read (${e.message})`); }
+  }
+  const newest = new Map();
+  for (const s of out) if (!newest.has(s.id) || newest.get(s.id).updated < s.updated) newest.set(s.id, s);
+  return [...newest.values()].sort((a, b) => b.updated - a.updated);
+}
+export function open(id, env) {
+  if (!sqlite || !/^ses_\w+$/.test(id)) return null;
+  for (const file of databases(env)) {
+    const hit = using(file, (db) => ['session_v2', 'session'].map((table) => { const r = db.rows(table, { id })?.[0]; return r && { app, id, cwd: r.directory, updated: Number(r.time_updated), file, table }; }).find(Boolean));
+    if (hit) return hit;
+  }
+  return null;
+}
+
+const stamp = (row) => sha(`${row.type ?? ''}\n${row.data}`);
+export function read(ref) {
+  const s = { app, label, id: ref.id, cwd: ref.cwd, file: ref.file, start: null, end: null, events: [], problems: [] };
+  let bad = 0, last = 0;
+  using(ref.file, (db) => {
+    const v2 = ref.table === 'session_v2';
+    const messages = db.rows(v2 ? 'session_message' : 'message', { session_id: ref.id }, v2 ? ['seq'] : ['time_created', 'id']) ?? [];
+    const parts = db.rows(v2 ? 'session_part' : 'part', { session_id: ref.id }, v2 ? ['ordinal'] : ['id']) ?? [];
+    const byMessage = new Map();
+    for (const p of parts) { if (!byMessage.has(p.message_id)) byMessage.set(p.message_id, []); byMessage.get(p.message_id).push(p); }
+    for (const m of messages) {
+      const d = json(m.data);
+      if (!d) { bad++; continue; }
+      const kind = v2 ? m.type : d.role, at = Number(m.time_created) || d.time?.created || null;
+      const mine = (byMessage.get(m.id) ?? []).map((row) => ({ row, p: json(row.data) }));
+      bad += mine.filter((x) => !x.p).length;
+      const src = (table, row, extra) => ({ app, file: ref.file, table, key: extra, sha: stamp(row) });
+      const mSrc = src(v2 ? 'session_message' : 'message', m, { id: m.id });
+      const pSrc = (row) => (v2 ? src('session_part', row, { message_id: row.message_id, ordinal: row.ordinal }) : src('part', row, { id: row.id }));
+      if (at) { s.start ??= at; if (kind === 'user' || kind === 'assistant') s.end = Math.max(s.end ?? 0, at, d.time?.completed || 0); }
+      if (kind === 'user') {
+        last = v2 ? m.seq : at;
+        const texts = v2 ? [{ t: d.text, src: mSrc }] : mine.filter((x) => x.p?.type === 'text' && !x.p.synthetic && !x.p.ignored).map((x) => ({ t: x.p.text, src: pSrc(x.row) }));
+        const t = plain(texts.map((x) => x.t ?? '').join('\n')).trim();
+        if (t) s.events.push({ type: 'request', text: t, time: at, src: texts[0].src });
+        continue;
+      }
+      if (kind === 'idle' && d.error) { s.events.push({ type: 'stop', text: plain(d.error.message || d.error.type), limit: d.error.status === 429 || /limit/i.test(d.error.type || ''), time: at, src: mSrc }); continue; }
+      if (kind !== 'assistant') continue;
+      for (const { row, p } of mine) {
+        if (!p) continue;
+        const time = p.time?.completed || p.state?.time?.end || Number(row.time_updated) || at;
+        if (p.type === 'text' && p.text?.trim()) s.events.push({ type: 'say', text: plain(p.text), time, src: pSrc(row) });
+        else if (p.type === 'tool') tool(s, p, time, pSrc(row), ref);
+        if (time) s.end = Math.max(s.end ?? 0, time);
+      }
+      if (!v2 && d.error) s.events.push({ type: 'stop', text: plain(d.error.data?.message || d.error.name || 'error'), limit: d.error.data?.statusCode === 429, time: at, src: mSrc });
+    }
+  });
+  s.mark = { file: ref.file, table: ref.table, id: ref.id, after: last };
+  if (bad) s.problems.push(`${bad} damaged record${bad > 1 ? 's' : ''} in OpenCode's database could not be read`);
+  if (!s.events.length) s.problems.push('the OpenCode session has no records this version understands');
+  return s;
+}
+
+function tool(s, p, time, src, ref) {
+  const name = p.name ?? p.tool, st = p.state ?? {}, i = st.input ?? {}, meta = st.metadata ?? {};
+  const cwd = path.resolve(ref.cwd, i.workdir || '.');
+  const ok = st.status === 'completed';
+  if ((name === 'shell' || name === 'bash') && typeof i.command === 'string') {
+    const e = { type: 'command', command: i.command, cwd, shell: null, state: 'open', exit: null, why: 'the session stopped before a result was recorded', time: p.time?.ran || p.time?.created || st.time?.start || time, src };
+    e.output = plain(Array.isArray(st.content) ? st.content.map((c) => c?.text ?? '').join('\n') : st.output ?? '').slice(-TAIL);
+    const exit = typeof meta.exit === 'number' ? meta.exit : null;
+    if (ok || st.status === 'error') {
+      e.ended = time;
+      if (exit !== null) { e.state = 'done'; e.exit = exit; e.why = null; }
+      else if (meta.status === 'running') { e.state = 'background'; e.output = ''; e.why = 'it was sent to the background and its result is not in this record'; }
+      else { e.state = ok ? 'cut' : 'refused'; e.why = ok ? 'the record has no exit code' : 'it did not run or gave no exit code'; }
+    }
+    s.events.push(e);
+    return;
+  }
+  if (!ok) return;
+  const file = i.path ?? i.filePath;
+  if ((name === 'edit' || name === 'write') && typeof file === 'string') s.events.push({ type: 'edit', file: path.resolve(cwd, file), text: (name === 'write' ? i.content : i.newString) ?? null, by: 'the agent', time, src });
+  else if (name === 'multiedit' && typeof file === 'string') s.events.push({ type: 'edit', file: path.resolve(cwd, file), text: (i.edits ?? []).map((x) => x.newString ?? '').join('\n'), by: 'the agent', time, src });
+  else if (name === 'patch' || name === 'apply_patch') {
+    let cur = null;
+    const files = [];
+    for (const l of String(i.patchText ?? i.patch ?? i.input ?? '').split('\n')) {
+      const m = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(l), mv = /^\*\*\* Move to: (.+)$/.exec(l);
+      if (m) files.push(cur = { file: m[2].trim(), lines: m[1] === 'Delete' ? null : [] });
+      else if (mv && cur) cur.file = mv[1].trim();
+      else if (cur?.lines && l.startsWith('+')) cur.lines.push(l.slice(1));
+    }
+    for (const f of files) s.events.push({ type: 'edit', file: path.resolve(cwd, f.file), text: f.lines?.join('\n') ?? null, by: 'the agent', time, src });
+  } else if (name === 'todowrite' && Array.isArray(i.todos)) s.events.push({ type: 'todo', all: i.todos.map((x) => ({ text: plain(x?.content), done: ['completed', 'cancelled'].includes(x?.status) })), time, src });
+}
+
+export function recheck(src) {
+  if (!sqlite || !fs.existsSync(src.file)) return 'missing';
+  try { return using(src.file, (db) => { const r = db.rows(src.table, src.key)?.[0]; return !r ? 'missing' : stamp(r) === src.sha ? 'same' : 'different'; }); } catch { return 'missing'; }
+}
+export function requestsAfter(mark) {
+  if (!sqlite || !fs.existsSync(mark.file)) return null;
+  try {
+    return using(mark.file, (db) => {
+      const v2 = mark.table === 'session_v2';
+      if (!db.rows(mark.table, { id: mark.id })?.length) return null;
+      return db.rows(v2 ? 'session_message' : 'message', { session_id: mark.id }).filter((m) => (v2 ? m.type === 'user' && m.seq > mark.after : json(m.data)?.role === 'user' && m.time_created > mark.after)).length;
+    });
+  } catch { return null; }
+}
+export const where = (src) => `${label} database, ${src.table} ${src.key.id ?? `${src.key.message_id} #${src.key.ordinal}`}`;

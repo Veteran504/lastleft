@@ -1,0 +1,169 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { parseArgs } from 'node:util';
+import { plain, plural, time, UserError, writeFileSafe } from './util.js';
+import { DIR, excludeFromGit, openProject } from './git.js';
+import { findSessions, isCurrent, openSession, prepare, readerFor } from './readers/index.js';
+import { build, FORMAT } from './build.js';
+import { check, rerun } from './check.js';
+import { briefing, checkText, counts, handoffText } from './render.js';
+
+const HELP = `lastleft: pick up a coding session that stopped, and see what is still true.
+
+Usage: lastleft <command> [options]
+
+  rescue   Make a handoff from git and the latest saved session of this folder.
+  save     The same, for the session you are in, with your own notes added.
+  check    Test every statement in the handoff against the project now.
+  resume   Check, then print a short briefing for the next session.
+
+Options for rescue and save
+  --session <id|file>  Use this session instead of the latest one
+  --app <name>         Only look at claude-code or opencode, or "none" for git alone
+  --goal <text>        (save) What this work is for
+  --next <text>        (save) The next step
+  --dead-end <text>    (save) Something tried that did not work; can be repeated
+  --note <text>        (save) Anything else; can be repeated
+
+Options for check and resume
+  --rerun              Show the recorded test command, then run it again
+  --rerun=<S12>        The same for one statement, by its number
+  --timeout <seconds>  Time limit for a command that is run again (600)
+
+Everywhere
+  --dir <folder>       The project folder (default: this one)
+  --json               Print JSON
+  --help, --version
+
+Handoffs are kept in ${DIR}/ and out of git. Reads Claude Code and OpenCode sessions
+without changing them. Uses no AI and no network.
+Exit codes: 0 fine, 1 something changed since the handoff, 2 it could not be done.`;
+
+const OPTIONS = {
+  session: { type: 'string' }, app: { type: 'string' }, goal: { type: 'string' }, next: { type: 'string' },
+  'dead-end': { type: 'string', multiple: true }, note: { type: 'string', multiple: true },
+  rerun: { type: 'string' }, timeout: { type: 'string' }, dir: { type: 'string' }, json: { type: 'boolean' },
+  help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
+};
+const ALLOWED = {
+  rescue: ['session', 'app'], save: ['session', 'app', 'goal', 'next', 'dead-end', 'note'],
+  check: ['rerun', 'timeout'], resume: ['rerun', 'timeout'],
+};
+
+export async function main(argv, { env = process.env, out = (s) => process.stdout.write(s + '\n'), err = (s) => process.stderr.write(s + '\n') } = {}) {
+  try {
+    let args;
+    try { args = parseArgs({ args: argv.map((a) => (a === '--rerun' ? '--rerun=tests' : a)), options: OPTIONS, allowPositionals: true }); } catch (e) { throw new UserError(`${e.message.split('. ')[0]}. See "lastleft --help".`); }
+    const { values: o, positionals: [cmd, ...rest] } = args;
+    if (o.version) { out(JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version); return 0; }
+    if (o.help || cmd === 'help' || !cmd) { out(HELP); return cmd || o.help ? 0 : 2; }
+    if (!(cmd in ALLOWED)) throw new UserError(`"${cmd}" is not a command. Use rescue, save, check or resume.`);
+    if (rest.length) throw new UserError(`"${rest[0]}" was not expected after "${cmd}". Put quotes around text with spaces.`);
+    for (const k of Object.keys(o)) if (!['dir', 'json', ...ALLOWED[cmd]].includes(k)) throw new UserError(`--${k} does not work with "${cmd}".`);
+    const dir = path.resolve(o.dir ?? process.cwd());
+    if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new UserError(`There is no folder "${dir}".`);
+    await prepare();
+    const project = openProject(dir), io = { env, out, err };
+    return cmd === 'rescue' || cmd === 'save' ? make(cmd, o, project, io) : verify(cmd, o, project, io);
+  } catch (e) {
+    if (e instanceof UserError) { err(`lastleft: ${e.message}`); return 2; }
+    err(`lastleft: something unexpected went wrong: ${e.message}`);
+    err(env.LASTLEFT_DEBUG ? e.stack : 'Set LASTLEFT_DEBUG=1 to see where. Reports are welcome: https://github.com/Veteran504/lastleft/issues');
+    return 2;
+  }
+}
+
+function chooseSession(cmd, o, project, env, problems) {
+  if (o.app && !['claude', 'claude-code', 'opencode', 'none'].includes(o.app)) throw new UserError('--app must be claude-code, opencode or none.');
+  if (o.app === 'none') { problems.push('saved sessions were left out, as asked'); return {}; }
+  if (o.session) { const s = readerFor(openSession(o.session, env).app).read(openSession(o.session, env)); return { session: s, others: 0 }; }
+  const all = findSessions({ project, env, app: o.app, problems });
+  const own = all.filter((r) => isCurrent(r, env));
+  // Rescue is run from a new session about an old one; save is run from the session it is about.
+  const order = cmd === 'save' ? [...own, ...all.filter((r) => !own.includes(r))] : [...all.filter((r) => !own.includes(r)), ...own];
+  for (const ref of order.slice(0, 10)) {
+    try {
+      const s = readerFor(ref.app).read(ref);
+      if (s.events.some((e) => e.type !== 'stop')) return { session: s, others: all.length - 1, own: own.includes(ref), skipped: cmd === 'rescue' && own.length > 0 && !own.includes(ref) };
+    } catch (e) { problems.push(`${readerFor(ref.app).label} session ${ref.id} could not be read (${plain(e.message)})`); }
+  }
+  problems.push(all.length ? 'the saved sessions for this folder have nothing in them that could be used' : 'no saved Claude Code or OpenCode session was found for this folder');
+  return {};
+}
+
+function make(cmd, o, project, { env, out }) {
+  const problems = [];
+  if (!project.git) problems.push(`${project.why}, so branch, commits and uncommitted changes are unknown`);
+  const { session, others, skipped } = chooseSession(cmd, o, project, env, problems);
+  const folder = path.join(project.root, DIR), file = path.join(folder, 'handoff.json');
+  const now = Date.now();
+  let old = null;
+  try { old = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* none, or damaged */ }
+  // Notes can't be rebuilt from a log, so a later handoff of the same session keeps them.
+  const kept = old?.format === FORMAT && old.session && old.session.id === session?.id ? old.statements.filter((s) => s.note).map((s) => s.note) : [];
+  const given = [['goal', o.goal], ['next', o.next], ...(o['dead-end'] ?? []).map((t) => ['dead', t]), ...(o.note ?? []).map((t) => ['note', t])].filter(([, t]) => t?.trim()).map(([kind, text]) => ({ kind, text: text.trim(), time: now }));
+  const single = new Set(given.map((n) => n.kind).filter((k) => k === 'goal' || k === 'next'));
+  const notes = [...kept.filter((n) => !single.has(n.kind) && !given.some((g) => g.text === n.text)), ...given];
+  const h = build({ project, session, notes, problems, now });
+  for (const s of h.statements) if (s.note) s.note = { ...s.note, text: s.quote };
+
+  try {
+    fs.mkdirSync(folder, { recursive: true });
+    if (project.git && !excludeFromGit(project.root)) h.problems.push(`${DIR}/ could not be added to git's exclude file; don't commit it`);
+    if (fs.existsSync(file)) {
+      const prev = path.join(folder, 'previous');
+      fs.mkdirSync(prev, { recursive: true });
+      const stamp = new Date(fs.statSync(file).mtimeMs).toISOString().replace(/[:.]/g, '-');
+      fs.renameSync(file, path.join(prev, `${stamp}.json`));
+      for (const f of fs.readdirSync(prev).filter((f) => /^\d{4}-.*\.json$/.test(f)).sort().slice(0, -10)) fs.unlinkSync(path.join(prev, f));
+    }
+    writeFileSafe(file, JSON.stringify(h, null, 1));
+    writeFileSafe(path.join(folder, 'HANDOFF.md'), handoffText(h));
+  } catch (e) { throw new UserError(`The handoff could not be written to ${folder}: ${e.message}`); }
+
+  if (o.json) { out(JSON.stringify({ file, ...h }, null, 2)); return 0; }
+  out(`Handoff written to ${path.join(folder, 'HANDOFF.md')} with ${plural(h.statements.length, 'statement')}.`);
+  out(h.session ? `Session: ${h.session.label} ${h.session.id}, last active ${time(h.session.end)}${others ? ` (the latest of ${others + 1} for this folder; choose another with --session)` : ''}` : 'Session: none; made from the project alone.');
+  if (skipped) out('The session you are running this in was left out. Use "lastleft save" to hand that one over.');
+  const brief = (kind, name) => { const s = h.statements.find((x) => x.kind === kind); if (s) out(`${name}: ${s.text}${s.quote && kind !== 'test' ? `: "${s.quote.replace(/\s+/g, ' ').slice(0, 140)}"` : ''}`); };
+  brief('test', 'Tests'); brief('next', 'Next');
+  for (const p of h.problems) out(`Note: ${p}`);
+  out('\nIn the next session, run: lastleft resume');
+  return 0;
+}
+
+function load(project) {
+  const file = path.join(project.root, DIR, 'handoff.json');
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch { throw new UserError(`There is no handoff in ${project.root}. Make one with "lastleft rescue".`); }
+  let h = null;
+  try { h = JSON.parse(raw); } catch { /* handled below */ }
+  if (h?.tool === 'lastleft' && h.format > FORMAT) throw new UserError('This handoff was made by a newer version of lastleft.');
+  const sound = h?.tool === 'lastleft' && h.format === FORMAT && h.project && Array.isArray(h.statements) && Array.isArray(h.problems) && h.statements.every((s) => s && typeof s.id === 'string' && typeof s.text === 'string' && s.check && s.source);
+  if (!sound) throw new UserError(`${file} is damaged. Make a new handoff with "lastleft rescue"; earlier ones are in ${DIR}/previous.`);
+  return h;
+}
+
+function verify(cmd, o, project, { env, out, err }) {
+  const timeout = Number(o.timeout ?? 600);
+  if (!(timeout > 0)) throw new UserError('--timeout must be a number of seconds.');
+  const h = load(project), extra = [];
+  let target = null;
+  if (o.rerun) {
+    target = h.statements.find((s) => s.check.type === 'result' && (o.rerun === 'tests' ? s.kind === 'test' : s.id.toLowerCase() === o.rerun.toLowerCase()));
+    if (!target) throw new UserError(o.rerun === 'tests' ? 'The handoff has no recorded test command to run again.' : `${o.rerun} is not a statement with a command that can be run again.`);
+  }
+  const results = check(h, project);
+  if (target) { const i = results.findIndex((r) => r.id === target.id); results[i] = { id: target.id, ...rerun(target, project, { timeout, say: err }) }; }
+  const newer = findSessions({ project, env, problems: [] }).filter((r) => !isCurrent(r, env) && r.id !== h.session?.id && r.updated > h.created);
+  if (newer.length) extra.push(`${plural(newer.length, 'other session')} in this folder ${newer.length === 1 ? 'was' : 'were'} active after this handoff was made (latest: ${readerFor(newer[0].app).label} ${newer[0].id}); this may be the one you are in`);
+  const c = counts(results), code = c.changed ? 1 : 0;
+  if (o.json) {
+    const by = new Map(results.map((r) => [r.id, r]));
+    out(JSON.stringify({ created: h.created, session: h.session, counts: c, statements: h.statements.map(({ id, kind, text, quote, command, source }) => ({ id, kind, text, quote, command, source: source.text, ...by.get(id) })), problems: [...h.problems, ...extra] }, null, 2));
+  } else if (cmd === 'check') {
+    out(checkText(h, results, process.stdout.isTTY && !env.NO_COLOR));
+    for (const p of extra) out(`Note: ${p}`);
+  } else out(briefing(h, results, extra));
+  return cmd === 'resume' ? 0 : code;
+}

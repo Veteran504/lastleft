@@ -1,0 +1,220 @@
+/** Reads Claude Code's session files (~/.claude/projects/<folder>/<session>.jsonl). Never writes to them. */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { plain, sha } from '../util.js';
+
+export const app = 'claude-code';
+export const label = 'Claude Code';
+const TAIL = 16000;
+
+export const home = (env) => path.join(env.CLAUDE_CONFIG_DIR || path.join(env.LASTLEFT_HOME || os.homedir(), '.claude'), 'projects');
+export const currentId = (env) => env.CLAUDE_CODE_SESSION_ID || null;
+
+/** Calls onLine(buffer, offset, complete) for each line without loading the file at once. onLine may return false to stop. */
+function eachLine(file, onLine, start = 0) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(1 << 20);
+    let parts = [], held = 0, lineStart = start, pos = start, n;
+    while ((n = fs.readSync(fd, chunk, 0, chunk.length, pos)) > 0) {
+      let from = 0, nl;
+      const view = chunk.subarray(0, n);
+      while ((nl = view.indexOf(10, from)) !== -1) {
+        const piece = view.subarray(from, nl);
+        const line = parts.length ? Buffer.concat([...parts, piece]) : Buffer.from(piece);
+        if (line.length && onLine(line, lineStart, true) === false) return;
+        parts = []; held = 0;
+        from = nl + 1; lineStart = pos + from;
+      }
+      if (from < n) { parts.push(Buffer.from(view.subarray(from))); held += n - from; }
+      pos += n;
+    }
+    if (held) onLine(Buffer.concat(parts), lineStart, false);
+  } finally { fs.closeSync(fd); }
+}
+const parse = (buf) => { try { const v = JSON.parse(buf.toString('utf8')); return v && typeof v === 'object' ? v : null; } catch { return null; } };
+
+function firstCwd(file) {
+  let cwd = null, seen = 0;
+  eachLine(file, (buf) => {
+    seen += buf.length;
+    if (buf.includes('"cwd"')) cwd = parse(buf)?.cwd ?? null;
+    return typeof cwd === 'string' ? false : seen < 8e6;
+  });
+  return typeof cwd === 'string' ? cwd : null;
+}
+
+/** Saved sessions that were started in the project, newest first. */
+export function find({ accepts, env }) {
+  const base = home(env), out = [];
+  let dirs;
+  try { dirs = fs.readdirSync(base, { withFileTypes: true }).filter((d) => d.isDirectory()); } catch { return []; }
+  for (const d of dirs) {
+    const dir = path.join(base, d.name);
+    let files;
+    try {
+      files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).map((f) => {
+        const full = path.join(dir, f), s = fs.statSync(full);
+        return { full, id: f.slice(0, -6), updated: s.mtimeMs, size: s.size };
+      }).filter((f) => f.size > 0).sort((a, b) => b.updated - a.updated);
+    } catch { continue; }
+    let folder;
+    for (const f of files) {
+      // Every session in one of these folders was started in the same place; the first readable one says where.
+      if (folder === undefined) { try { folder = firstCwd(f.full) ?? undefined; } catch { /* unreadable: try the next */ } }
+      if (folder === undefined) continue;
+      if (!accepts(folder)) break;
+      out.push({ app, id: f.id, cwd: folder, updated: f.updated, file: f.full });
+    }
+  }
+  return out;
+}
+
+export function open(idOrPath, env) {
+  if (idOrPath.endsWith('.jsonl') && fs.existsSync(idOrPath)) {
+    const file = path.resolve(idOrPath);
+    return { app, id: path.basename(file, '.jsonl'), cwd: firstCwd(file), updated: fs.statSync(file).mtimeMs, file };
+  }
+  if (!/^[\w-]+$/.test(idOrPath)) return null;
+  let dirs = [];
+  try { dirs = fs.readdirSync(home(env)); } catch { return null; }
+  for (const d of dirs) {
+    const file = path.join(home(env), d, `${idOrPath}.jsonl`);
+    if (fs.existsSync(file)) return open(file, env);
+  }
+  return null;
+}
+
+const textOf = (content) => (typeof content === 'string' ? content
+  : Array.isArray(content) ? content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n') : '');
+
+/** The words a person typed in this record, or null when it isn't a request from them. */
+function requestText(d) {
+  let raw = null, images = 0;
+  if (d.isSidechain) return null;
+  if (d.type === 'user' && d.message) {
+    if (d.isMeta || d.isCompactSummary || d.hookText || d.isVisibleInTranscriptOnly) return null;
+    const c = d.message.content;
+    if (Array.isArray(c)) { if (c.some((b) => b?.type === 'tool_result')) return null; images = c.filter((b) => b?.type === 'image').length; }
+    raw = textOf(c);
+  } else if (d.type === 'attachment' && d.attachment?.type === 'queued_command' && d.attachment.commandMode === 'prompt' && !d.attachment.isMeta) {
+    raw = textOf(d.attachment.prompt);
+    d = { origin: d.attachment.origin };
+  } else return null;
+  if (d.origin?.kind && !['human', 'plugin'].includes(d.origin.kind)) return null;
+  let t = raw.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+  const cmd = /<command-name>\s*([^<]+?)\s*<\/command-name>/.exec(t);
+  if (cmd) t = `${cmd[1].startsWith('/') ? '' : '/'}${cmd[1]} ${/<command-args>([\s\S]*?)<\/command-args>/.exec(t)?.[1] ?? ''}`.trim();
+  if (/^<(?:local-command|task-notification|bash-|conversation-checkpoint|system-update|user-memory)/.test(t) || /^\[Request interrupted/.test(t)) return null;
+  if (['/clear', '/exit', '/compact', '/resume', '/model', '/usage', '/login', '/config'].includes(t.split(/\s/)[0])) return null;
+  if (!t && images) t = `(${images} image${images > 1 ? 's' : ''}, no text)`;
+  return t ? plain(t) : null;
+}
+
+const EDITS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
+const SHELLS = { Bash: 'bash', PowerShell: 'powershell' };
+
+export function read(ref) {
+  const s = { app, label, id: ref.id, cwd: ref.cwd, file: ref.file, start: null, end: null, events: [], problems: [] };
+  const open = new Map();
+  let lineNo = 0, bad = 0, known = 0, cut = false, end = 0;
+  const add = (e, d, buf, offset) => s.events.push({
+    ...e, time: Date.parse(d.timestamp) || null,
+    src: { app, file: ref.file, line: lineNo, offset, length: buf.length, sha: sha(buf) },
+  });
+  const shellEdits = (diff, cwd, d, buf, offset) => {
+    if (!diff) return;
+    const files = new Set([...(diff.changedFiles || []), ...(diff.createdFiles || []), ...(diff.deletedFiles || []), ...(diff.files || []).map((f) => f?.filePath)]);
+    for (const f of files) if (typeof f === 'string') add({ type: 'edit', file: path.resolve(cwd, f), text: null, by: 'a command' }, d, buf, offset);
+  };
+  eachLine(ref.file, (buf, offset, complete) => {
+    lineNo++; end = offset + buf.length + (complete ? 1 : 0);
+    const d = parse(buf);
+    if (!d) { if (complete) bad++; else { cut = true; end = offset; } return; }
+    if (!['user', 'assistant', 'system', 'attachment'].includes(d.type)) return;
+    known++;
+    const t = Date.parse(d.timestamp);
+    if (t) { s.start ??= t; if (d.type === 'user' || d.type === 'assistant') s.end = Math.max(s.end ?? 0, t); }
+    const cwd = typeof d.cwd === 'string' ? d.cwd : ref.cwd || '.';
+    const ask = requestText(d);
+    if (ask) { add({ type: 'request', text: ask }, d, buf, offset); return; }
+    if (d.type === 'system') { if (d.bashEditDiff) shellEdits(d.bashEditDiff, cwd, d, buf, offset); return; }
+    if (d.isSidechain) return;
+    const content = Array.isArray(d.message?.content) ? d.message.content : [];
+    if (d.type === 'assistant') {
+      if (d.isApiErrorMessage) { add({ type: 'stop', text: plain(textOf(d.message.content)), limit: d.error === 'rate_limit' }, d, buf, offset); return; }
+      for (const b of content) {
+        if (b?.type === 'text' && b.text?.trim()) add({ type: 'say', text: plain(b.text) }, d, buf, offset);
+        if (b?.type !== 'tool_use') continue;
+        const i = b.input && typeof b.input === 'object' ? b.input : {};
+        if (b.name in SHELLS && typeof i.command === 'string') {
+          add({ type: 'command', command: i.command, cwd, shell: SHELLS[b.name], state: 'open', exit: null, output: '', why: 'the session stopped before a result was recorded' }, d, buf, offset);
+          open.set(b.id, { event: s.events.at(-1) });
+        } else if (EDITS.has(b.name)) open.set(b.id, { edit: { file: i.file_path || i.notebook_path, text: editText(b.name, i) } });
+        else if (b.name === 'TodoWrite' && Array.isArray(i.todos)) add({ type: 'todo', all: i.todos.map((x) => ({ text: plain(x?.content), done: x?.status === 'completed' })) }, d, buf, offset);
+        else if (b.name === 'TaskCreate' && i.subject) open.set(b.id, { task: plain(i.subject) });
+        else if (b.name === 'TaskUpdate' && i.taskId && i.status) add({ type: 'todo', id: String(i.taskId), done: i.status === 'completed' || i.status === 'deleted' }, d, buf, offset);
+      }
+      return;
+    }
+    for (const b of content) {
+      if (b?.type !== 'tool_result') continue;
+      const o = open.get(b.tool_use_id), r = d.toolUseResult && typeof d.toolUseResult === 'object' ? d.toolUseResult : {};
+      open.delete(b.tool_use_id);
+      if (r.bashEditDiff) shellEdits(r.bashEditDiff, cwd, d, buf, offset);
+      if (!o) continue;
+      if (o.edit) { if (!b.is_error && o.edit.file) add({ type: 'edit', file: path.resolve(cwd, o.edit.file), text: o.edit.text, by: 'the agent' }, d, buf, offset); continue; }
+      if (o.task) { const id = r.task?.id ?? /#(\d+)/.exec(textOf(b.content))?.[1]; add({ type: 'todo', id: String(id ?? o.task), text: o.task, done: false }, d, buf, offset); continue; }
+      finish(o.event, b, r, d, { app, file: ref.file, line: lineNo, offset, length: buf.length, sha: sha(buf) });
+    }
+  });
+  s.mark = { file: ref.file, offset: end };
+  if (bad) s.problems.push(`${bad} damaged line${bad > 1 ? 's' : ''} in the session file could not be read and ${bad > 1 ? 'were' : 'was'} skipped`);
+  if (cut) s.problems.push('the session file ends in the middle of a line; that last record is missing');
+  if (!known) s.problems.push('the session file has no records this version understands; its format may have changed');
+  return s;
+}
+
+function finish(e, b, r, d, src) {
+  const text = plain(textOf(b.content) || [r.stdout, r.stderr].filter(Boolean).join('\n'));
+  e.ended = Date.parse(d.timestamp) || null;
+  e.src = src;
+  e.output = text.slice(-TAIL);
+  e.why = null;
+  const code = /^(?:Error: )?Exit code (\d+)/.exec(text);
+  if (r.backgroundTaskId) { e.state = 'background'; e.output = ''; e.why = 'it was sent to the background and its result is not in this record'; }
+  else if (r.interrupted || r.timedOutAfterMs) { e.state = 'cut'; e.why = r.timedOutAfterMs ? 'it was stopped by a time limit' : 'it was interrupted'; }
+  else if (b.is_error) {
+    if (code) { e.state = 'done'; e.exit = Number(code[1]); e.output = e.output.replace(/^(?:Error: )?Exit code \d+\n?/, ''); }
+    else { e.state = 'refused'; e.why = 'it did not run or gave no exit code'; }
+  } else {
+    e.state = 'done'; e.exit = r.returnCodeInterpretation ? null : 0;
+    if (r.returnCodeInterpretation) e.why = plain(r.returnCodeInterpretation);
+    if (r.hiddenRunFailure) e.masked = true;
+  }
+}
+const editText = (name, i) => (name === 'Write' ? i.content : name === 'NotebookEdit' ? null
+  : Array.isArray(i.edits) ? i.edits.map((x) => x?.new_string ?? '').join('\n') : i.new_string) ?? null;
+
+/** Is the record a statement came from still there and unchanged? same | different | missing */
+export function recheck(src) {
+  let fd;
+  try { fd = fs.openSync(src.file, 'r'); } catch { return 'missing'; }
+  try {
+    const buf = Buffer.alloc(src.length);
+    const n = fs.readSync(fd, buf, 0, src.length, src.offset);
+    return n === src.length && sha(buf) === src.sha ? 'same' : 'different';
+  } finally { fs.closeSync(fd); }
+}
+
+/** How many requests the person made after the mark, or null when the log is gone. */
+export function requestsAfter(mark) {
+  try {
+    if (fs.statSync(mark.file).size < mark.offset) return null;
+    let n = 0;
+    eachLine(mark.file, (buf) => { const d = parse(buf); if (d && requestText(d)) n++; }, mark.offset);
+    return n;
+  } catch { return null; }
+}
+export const where = (src) => `${label} session file, line ${src.line}`;
