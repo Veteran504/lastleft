@@ -81,12 +81,17 @@ function chooseSession(cmd, o, project, env, problems) {
   const own = all.filter((r) => isCurrent(r, env));
   // Rescue is run from a new session about an old one; save is run from the session it is about.
   const order = cmd === 'save' ? [...own, ...all.filter((r) => !own.includes(r))] : [...all.filter((r) => !own.includes(r)), ...own];
+  const use = (ref, s, idle = 0) => ({ session: s, others: all.length - 1, own: own.includes(ref), skipped: cmd === 'rescue' && own.length > 0 && !own.includes(ref), idle });
+  // Trying again after a limit leaves newer sessions in which nothing happened. The work is in an older one.
+  let asked = null, idle = 0;
   for (const ref of order.slice(0, 10)) {
     try {
       const s = readerFor(ref.app).read(ref);
-      if (s.events.some((e) => e.type !== 'stop')) return { session: s, others: all.length - 1, own: own.includes(ref), skipped: cmd === 'rescue' && own.length > 0 && !own.includes(ref) };
+      if (s.events.some((e) => ['say', 'command', 'edit'].includes(e.type)) || (cmd === 'save' && own.includes(ref))) return use(ref, s, idle);
+      if (s.events.some((e) => e.type === 'request')) { asked ??= use(ref, s); idle++; }
     } catch (e) { problems.push(`${readerFor(ref.app).label} session ${ref.id} could not be read (${plain(e.message)})`); }
   }
+  if (asked) return asked;
   problems.push(all.length ? 'the saved sessions for this folder have nothing in them that could be used' : 'no saved Claude Code or OpenCode session was found for this folder');
   return {};
 }
@@ -94,7 +99,7 @@ function chooseSession(cmd, o, project, env, problems) {
 function make(cmd, o, project, { env, out }) {
   const problems = [];
   if (!project.git) problems.push(`${project.why}, so branch, commits and uncommitted changes are unknown`);
-  const { session, others, skipped, own } = chooseSession(cmd, o, project, env, problems);
+  const { session, others, skipped, own, idle } = chooseSession(cmd, o, project, env, problems);
   const folder = path.join(project.root, DIR), file = path.join(folder, 'handoff.json');
   const now = Date.now();
   let old = null;
@@ -126,6 +131,7 @@ function make(cmd, o, project, { env, out }) {
   if (o.json) { out(JSON.stringify({ file, ...h }, null, 2)); return 0; }
   out(`Handoff written to ${path.join(folder, 'HANDOFF.md')} with ${plural(h.statements.length, 'statement')}.`);
   out(h.session ? `Session: ${h.session.label} ${h.session.id}, last active ${time(h.session.end)}${others ? ` (the latest of ${others + 1} for this folder; choose another with --session)` : ''}` : 'Session: none; made from the project alone.');
+  if (idle) out(`${idle === 1 ? 'A newer session was' : `${idle} newer sessions were`} passed over, because the agent did nothing in ${idle === 1 ? 'it' : 'them'}.`);
   if (skipped) out('The session you are running this in was left out. Use "lastleft save" to hand that one over.');
   const brief = (kind, name) => { const s = h.statements.find((x) => x.kind === kind); if (s) out(`${name}: ${s.text}${s.quote && kind !== 'test' ? `: "${s.quote.replace(/\s+/g, ' ').slice(0, 140)}"` : ''}`); };
   brief('test', 'Tests'); brief('next', 'Next');

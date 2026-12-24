@@ -84,3 +84,9 @@ test('one record of an unknown shape costs only itself', async () => {
   const r = await w.run('rescue'); assert.equal(r.code, 0); assert.match(r.out, /unexpected shape/);
   assert.deepEqual(w.handoff().statements.filter((x) => x.kind === 'request').map((x) => x.quote), ['first', 'second']); assert.match(w.handoff().statements.find((x) => x.kind === 'test').text, /passed/);
 });
+test('retries that hit the limit at once do not hide the session with the work', async () => {
+  const w = world(); claude(w, { start: Date.now() - 7200e3 }).ask('the real task').bash('npm test').limit().save();
+  for (const n of [1, 2]) claude(w, { id: `eeeeeeee-0000-0000-0000-00000000000${n}`, start: Date.now() - 3600e3 + n * 60e3 }).ask('continue').limit().save();
+  const r = await w.run('rescue'); assert.match(r.out, /2 newer sessions were passed over/); assert.equal(w.handoff().statements.find((x) => x.kind === 'request').quote, 'the real task');
+  const v = world(); claude(v).ask('only this').limit().save(); await v.run('rescue'); assert.equal(v.handoff().statements.find((x) => x.kind === 'request').quote, 'only this');
+});

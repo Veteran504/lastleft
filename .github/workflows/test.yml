@@ -12,6 +12,9 @@ jobs:
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
         node: [22, 24]
+        exclude: # GitHub's Mac machines are scarce, one is enough
+          - os: macos-latest
+            node: 24
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5

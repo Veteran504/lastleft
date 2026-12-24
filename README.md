@@ -100,7 +100,7 @@ It doesn't guess. `npm test | tail` hides the exit code of the tests, so unless 
 
 Both formats are undocumented and can change. If one can't be read, you still get a handoff from git, and it says what is missing.
 
-The full path (stop, rescue, break a file, resume, finish in a fresh session) was tried by hand on Windows, from Claude Code to Claude Code and from Claude Code to OpenCode. The automated tests run on Windows, macOS and Linux with made-up sessions.
+The full path (stop, rescue, break a file, resume, finish in a fresh session) was tried for real on Windows: from Claude Code to Claude Code, from Claude Code to OpenCode, and from OpenCode to OpenCode, where the first session was killed in the middle of a step and the second was told only to run `lastleft resume` and carry on. The automated tests run on Windows, macOS and Linux with made-up sessions.
 
 ## Privacy
 
