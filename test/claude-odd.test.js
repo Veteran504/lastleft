@@ -78,3 +78,9 @@ test('the source session files are never changed', async () => {
   await w.run('rescue'); await w.run('check'); await w.run('resume');
   assert.equal(fs.readFileSync(s.file, 'utf8'), before); assert.equal(fs.statSync(s.file).mtimeMs, m);
 });
+test('one record of an unknown shape costs only itself', async () => {
+  const w = world(), s = claude(w).ask('first'); s.rec('assistant', { message: { content: [{ type: 'text', text: { new: 'shape' } }] } }); s.rec('user', { message: null, toolUseResult: { bashEditDiff: { files: 7 } } });
+  s.use('Write', { file_path: path.join(w.root, 'README.md'), content: 5 }); s.bash('npm test').ask('second').save();
+  const r = await w.run('rescue'); assert.equal(r.code, 0); assert.match(r.out, /unexpected shape/);
+  assert.deepEqual(w.handoff().statements.filter((x) => x.kind === 'request').map((x) => x.quote), ['first', 'second']); assert.match(w.handoff().statements.find((x) => x.kind === 'test').text, /passed/);
+});

@@ -95,7 +95,7 @@ export function open(id, env) {
 const stamp = (row) => sha(`${row.type ?? ''}\n${row.data}`);
 export function read(ref) {
   const s = { app, label, id: ref.id, cwd: ref.cwd, file: ref.file, start: null, end: null, events: [], problems: [] };
-  let bad = 0, last = 0;
+  let bad = 0, odd = 0, last = 0;
   using(ref.file, (db) => {
     const v2 = ref.table === 'session_v2';
     const messages = db.rows(v2 ? 'session_message' : 'message', { session_id: ref.id }, v2 ? ['seq'] : ['time_created', 'id']) ?? [];
@@ -124,8 +124,8 @@ export function read(ref) {
       for (const { row, p } of mine) {
         if (!p) continue;
         const time = p.time?.completed || p.state?.time?.end || Number(row.time_updated) || at;
-        if (p.type === 'text' && p.text?.trim()) s.events.push({ type: 'say', text: plain(p.text), time, src: pSrc(row) });
-        else if (p.type === 'tool') tool(s, p, time, pSrc(row), ref);
+        if (p.type === 'text' && typeof p.text === 'string' && p.text.trim()) s.events.push({ type: 'say', text: plain(p.text), time, src: pSrc(row) });
+        else if (p.type === 'tool') { try { tool(s, p, time, pSrc(row), ref); } catch (e) { if (!(e instanceof TypeError)) throw e; odd++; } }
         if (time) s.end = Math.max(s.end ?? 0, time);
       }
       if (!v2 && d.error) s.events.push({ type: 'stop', text: plain(d.error.data?.message || d.error.name || 'error'), limit: d.error.data?.statusCode === 429, time: at, src: mSrc });
@@ -133,10 +133,12 @@ export function read(ref) {
   });
   s.mark = { file: ref.file, table: ref.table, id: ref.id, after: last, end: s.end };
   if (bad) s.problems.push(`${bad} damaged record${bad > 1 ? 's' : ''} in OpenCode's database could not be read`);
+  if (odd) s.problems.push(`${odd} record${odd > 1 ? 's' : ''} in OpenCode's database had an unexpected shape and may be missing here`);
   if (!s.events.length) s.problems.push('the OpenCode session has no records this version understands');
   return s;
 }
 
+const str = (x) => (typeof x === 'string' ? x : null);
 function tool(s, p, time, src, ref) {
   const name = p.name ?? p.tool, st = p.state ?? {}, i = st.input ?? {}, meta = st.metadata ?? {};
   const cwd = path.resolve(ref.cwd, i.workdir || '.');
@@ -156,7 +158,7 @@ function tool(s, p, time, src, ref) {
   }
   if (!ok) return;
   const file = i.path ?? i.filePath;
-  if ((name === 'edit' || name === 'write') && typeof file === 'string') s.events.push({ type: 'edit', file: path.resolve(cwd, file), text: (name === 'write' ? i.content : i.newString) ?? null, by: 'the agent', time, src });
+  if ((name === 'edit' || name === 'write') && typeof file === 'string') s.events.push({ type: 'edit', file: path.resolve(cwd, file), text: str(name === 'write' ? i.content : i.newString), by: 'the agent', time, src });
   else if (name === 'multiedit' && typeof file === 'string') s.events.push({ type: 'edit', file: path.resolve(cwd, file), text: (i.edits ?? []).map((x) => x.newString ?? '').join('\n'), by: 'the agent', time, src });
   else if (name === 'patch' || name === 'apply_patch') {
     let cur = null;

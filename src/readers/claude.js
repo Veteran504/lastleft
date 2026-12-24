@@ -120,7 +120,7 @@ const SHELLS = { Bash: 'bash', PowerShell: 'powershell' };
 export function read(ref) {
   const s = { app, label, id: ref.id, cwd: ref.cwd, file: ref.file, start: null, end: null, events: [], problems: [] };
   const open = new Map();
-  let lineNo = 0, bad = 0, known = 0, cut = false, end = 0;
+  let lineNo = 0, bad = 0, odd = 0, known = 0, cut = false, end = 0;
   const add = (e, d, buf, offset) => s.events.push({
     ...e, time: Date.parse(d.timestamp) || null,
     src: { app, file: ref.file, line: lineNo, offset, length: buf.length, sha: sha(buf) },
@@ -130,7 +130,7 @@ export function read(ref) {
     const files = new Set([...(diff.changedFiles || []), ...(diff.createdFiles || []), ...(diff.deletedFiles || []), ...(diff.files || []).map((f) => f?.filePath)]);
     for (const f of files) if (typeof f === 'string') add({ type: 'edit', file: path.resolve(cwd, f), text: null, by: 'a command' }, d, buf, offset);
   };
-  eachLine(ref.file, (buf, offset, complete) => {
+  const record = (buf, offset, complete) => {
     lineNo++; end = offset + buf.length + (complete ? 1 : 0);
     const d = parse(buf);
     if (!d) { if (complete) bad++; else { cut = true; end = offset; } return; }
@@ -170,9 +170,12 @@ export function read(ref) {
       if (o.task) { const id = r.task?.id ?? /#(\d+)/.exec(textOf(b.content))?.[1]; add({ type: 'todo', id: String(id ?? o.task), text: o.task, done: false }, d, buf, offset); continue; }
       finish(o.event, b, r, d, { app, file: ref.file, line: lineNo, offset, length: buf.length, sha: sha(buf) });
     }
-  });
+  };
+  // One record of an unknown shape must not cost the rest of the session.
+  eachLine(ref.file, (...a) => { try { record(...a); } catch (e) { if (!(e instanceof TypeError)) throw e; odd++; } });
   s.mark = { file: ref.file, offset: end };
   if (bad) s.problems.push(`${bad} damaged line${bad > 1 ? 's' : ''} in the session file could not be read and ${bad > 1 ? 'were' : 'was'} skipped`);
+  if (odd) s.problems.push(`${odd} record${odd > 1 ? 's' : ''} in the session file had an unexpected shape and may be missing here`);
   if (cut) s.problems.push('the session file ends in the middle of a line; that last record is missing');
   if (!known) s.problems.push('the session file has no records this version understands; its format may have changed');
   return s;
@@ -196,8 +199,10 @@ function finish(e, b, r, d, src) {
     if (r.hiddenRunFailure) e.masked = true;
   }
 }
-const editText = (name, i) => (name === 'Write' ? i.content : name === 'NotebookEdit' ? null
-  : Array.isArray(i.edits) ? i.edits.map((x) => x?.new_string ?? '').join('\n') : i.new_string) ?? null;
+function editText(name, i) {
+  const t = name === 'Write' ? i.content : name === 'NotebookEdit' ? null : Array.isArray(i.edits) ? i.edits.map((x) => x?.new_string ?? '').join('\n') : i.new_string;
+  return typeof t === 'string' ? t : null;
+}
 
 /** Is the record a statement came from still there and unchanged? same | different | missing */
 export function recheck(src) {
