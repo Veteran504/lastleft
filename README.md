@@ -7,7 +7,7 @@ Your AI usage runs out in the middle of a task. The agent can't write a handoff 
 ```
 $ lastleft resume
 
-## Changed since the handoff: look at these again first
+## Changed since then: look at these again first
 
 - S8 slug.js: edited by the agent 2026-12-24 06:37; modified, not committed
   Changed since: its content is different from the handoff; 0 of 1 lines from the agent's last edit are there now
@@ -53,6 +53,14 @@ lastleft resume
 
 Paste the briefing into the new session, or tell the new agent: *"Run `lastleft resume` and carry on from there."*
 
+**To have both done for you in Claude Code**, once per project:
+
+```sh
+lastleft setup            # or: lastleft setup --user, for all your projects
+```
+
+From then on, when you start Claude Code and the last session in that folder was cut off (by the usage limit, an error, a closed window), the new session gets the checked briefing by itself. You can simply type "carry on". If the last session ended normally, nothing happens. `lastleft setup --show` prints what it would add to your settings, and `--remove` takes it out again.
+
 **While you still have usage**, you or the agent can add what no log can show:
 
 ```sh
@@ -72,6 +80,7 @@ lastleft check --rerun    # shows the recorded test command, then runs it again
 | `save` | The same for the session you are in, plus your notes |
 | `check` | Marks each statement **confirmed**, **changed since** or **can't be checked**, with the evidence |
 | `resume` | Checks, then prints a short briefing |
+| `setup` | Adds (or removes) the hook that does both when Claude Code starts |
 
 `--session <id>` picks another session, `--json` prints JSON, and `lastleft --help` lists the rest. `check` ends with exit code 0 when nothing changed, 1 when something did and 2 when it could not run.
 
@@ -79,11 +88,11 @@ lastleft check --rerun    # shows the recorded test command, then runs it again
 
 | Statement | Confirmed when |
 |---|---|
-| A file was edited | its content has the same fingerprint as at the handoff |
+| A file was edited | nothing changed it after the session stopped, and its content has the same fingerprint as at the handoff |
 | No other file changed | git (or the folder) shows no other difference since |
 | The tests passed or failed | no project file changed after that run |
 | A command failed and never succeeded later | no project file changed after it |
-| Branch, last commit, half-finished merge or rebase | git still says so |
+| Branch, last commit, half-finished merge or rebase | git still says so, and it was already so when the session stopped |
 | You asked for something, a command was run | the record in the session log is still there, unchanged |
 | The next step, your notes | never: these are opinions, and are marked that way |
 
@@ -100,7 +109,7 @@ It doesn't guess. `npm test | tail` hides the exit code of the tests, so unless 
 
 Both formats are undocumented and can change. If one can't be read, you still get a handoff from git, and it says what is missing.
 
-The full path (stop, rescue, break a file, resume, finish in a fresh session) was tried for real on Windows: from Claude Code to Claude Code, from Claude Code to OpenCode, and from OpenCode to OpenCode, where the first session was killed in the middle of a step and the second was told only to run `lastleft resume` and carry on. The automated tests run on Windows, macOS and Linux with made-up sessions.
+The full path (stop, rescue, break a file, resume, finish in a fresh session) was tried for real on Windows: from Claude Code to Claude Code, from Claude Code to OpenCode, and from OpenCode to OpenCode, where the first session was killed in the middle of a step and the second was told only to run `lastleft resume` and carry on. With `setup`, a new Claude Code session was told only "Please carry on", and finished the work. The automated tests run on Windows, macOS and Linux with made-up sessions.
 
 ## Privacy
 
@@ -111,6 +120,7 @@ The full path (stop, rescue, break a file, resume, finish in a fresh session) wa
 
 ## Limits
 
+- `setup` works for Claude Code only. It looks back at most 7 days, adds up to a few seconds to the start of a session when there is something to tell, and nothing noticeable otherwise. The briefing is kept under 9,000 characters.
 - Files that git ignores (`node_modules`, `.env`, build output) aren't watched, so a test result can be "confirmed" although one of those changed. Without git, `node_modules` and Python's cache folders aren't watched either.
 - A changed file is only a reason to look again. Saving a file without changing it after a test run also counts, because the log can't tell the difference. The other way round, a file copied in with an old date after the tests isn't noticed.
 - It lists the last 5 requests, up to 60 files and the last 8 other commands. Work done by subagents is seen through git, not through their logs.
@@ -120,7 +130,7 @@ The full path (stop, rescue, break a file, resume, finish in a fresh session) wa
 
 Several good projects are close to this one:
 
-- [vhandoff](https://github.com/talenguyen/vhandoff) also checks a Claude Code or Codex session against git when you resume, and can do it from hooks. Choose it if you use Codex or want it automatic.
+- [vhandoff](https://github.com/talenguyen/vhandoff) also checks a Claude Code or Codex session against git when you resume, also from hooks, and before each compaction. Choose it if you use Codex.
 - [sukamenev/baton](https://github.com/sukamenev/baton) hands the whole session log to another agent, for eight agents and across computers. Choose it to keep the full history.
 - [Kaseban/baton](https://github.com/Kaseban/baton) converts a session from one app's format to another's.
 - [blader/baton](https://github.com/blader/baton) is a skill with which the agent writes a careful handoff itself, before it stops.
@@ -137,6 +147,6 @@ cd lastleft
 npm test
 ```
 
-Readers for other apps are welcome: see `src/readers/index.js` for the five functions one needs. Please never put real session content in a test.
+Readers for other apps are welcome: see `src/readers/index.js` for the functions one needs. Please never put real session content in a test.
 
 MIT licence.

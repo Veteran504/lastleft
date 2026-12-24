@@ -10,9 +10,18 @@ import { readerFor } from './readers/index.js';
 export const FORMAT = 1;
 const MAX = { requests: 5, request: 4000, files: 60, commands: 8, errors: 5, quote: 700 };
 
-export const lineHashes = (text) => text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 3).slice(0, 400).map((l) => sha(l).slice(0, 16));
+const lineHash = (l) => sha(l.trim()).slice(0, 16);
+/** Looks for an edit's lines in a file. The first and last may be parts of longer lines, so the whole line is what gets remembered. */
+export function findLines(abs, text) {
+  const want = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 3).slice(0, 400);
+  let content;
+  try { content = fs.readFileSync(abs, 'utf8'); } catch { return { total: want.length, lines: [] }; }
+  const all = content.split(/\r?\n/).map((l) => l.trim()), whole = new Set(all), lines = [];
+  for (const w of want) { const hit = whole.has(w) ? w : content.includes(w) ? all.find((l) => l.includes(w)) : null; if (hit) lines.push(lineHash(hit)); }
+  return { total: want.length, lines };
+}
 export function linesPresent(abs, hashes) {
-  try { const have = new Set(fs.readFileSync(abs, 'utf8').split(/\r?\n/).map((l) => sha(l.trim()).slice(0, 16))); return hashes.filter((h) => have.has(h)).length; } catch { return 0; }
+  try { const have = new Set(fs.readFileSync(abs, 'utf8').split(/\r?\n/).map(lineHash)); return hashes.filter((h) => have.has(h)).length; } catch { return 0; }
 }
 const cutTo = (s, n) => (s.length <= n ? s : `${s.slice(0, n)}\n[cut here: ${s.length - n} more characters are in the source]`);
 const lastLines = (s, n = 8) => s.split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()).slice(-n).join('\n').slice(-MAX.quote);
@@ -50,7 +59,9 @@ export function build({ project, session, notes = [], problems = [], live = fals
     state = gitState(project.root);
     const src = { text: 'git, when this handoff was made', time: now };
     add('git', state.branch ? `The branch is ${state.branch}` : 'No branch is checked out (detached HEAD)', src, { type: 'branch', branch: state.branch });
-    add('git', state.head ? `The last commit is ${state.head.slice(0, 9)} "${state.subject}"` : 'There are no commits yet', src, { type: 'head', head: state.head });
+    if (session?.branch && state.branch && session.branch !== state.branch) add('git', `The session worked on the branch ${session.branch}`, { app: session.app, text: `${session.label} session ${session.id}` }, { type: 'branch', branch: session.branch });
+    const late = session?.end && state.headTime > session.end + 5000;
+    add('git', state.head ? `The last commit is ${state.head.slice(0, 9)} "${state.subject}"${late ? `, made ${time(state.headTime)}, after the session's last activity` : ''}` : 'There are no commits yet', src, { type: 'head', head: state.head, ...(late && { after: true }) });
     if (state.operation) add('git', `A ${state.operation} is half finished${state.conflicts.length ? `, with conflicts in ${list(state.conflicts)}` : ' with no conflicted files left'}`, src, { type: 'operation', operation: state.operation, conflicts: state.conflicts });
     else if (state.conflicts.length) add('git', `There are unresolved conflicts in ${list(state.conflicts)}`, src, { type: 'operation', operation: null, conflicts: state.conflicts });
   }
@@ -79,11 +90,12 @@ export function build({ project, session, notes = [], problems = [], live = fals
     let text = `${f.rel}: ${bits.join('; ') || 'changed'}`;
     const check = { type: 'file', path: f.rel, hash };
     if (f.text && typeof hash === 'string') {
-      check.lines = lineHashes(f.text);
-      check.present = linesPresent(abs, check.lines);
-      if (check.present < check.lines.length) text += `. Only ${check.present} of ${check.lines.length} lines from the agent's last edit are in the file, so something changed it later`;
+      Object.assign(check, findLines(abs, f.text));
+      check.present = check.lines.length;
+      if (check.present < check.total) text += check.present ? `. Only ${check.present} of ${check.total} lines from the agent's last edit are in the file, so something changed it later` : ". Nothing of the agent's last edit is in the file, so something changed it later";
+      if (check.present < check.total) check.after = true;
     }
-    if (session?.end && hash) { try { const m = fs.statSync(abs).mtimeMs; if (m > session.end + 5000) text += `. It was written again ${time(m)}, after the session's last activity`; } catch { /* gone */ } }
+    if (session?.end && hash) { try { const m = fs.statSync(abs).mtimeMs; if (m > session.end + 5000) { text += `. It was written${f.last ? ' again' : ''} ${time(m)}, after the session's last activity`; check.after = true; } } catch { /* gone */ } }
     add('file', text, f.last ? from(f.last) : { text: 'git status, when this handoff was made', time: now }, check, { path: f.rel });
   }
   if (snap && project.git) {

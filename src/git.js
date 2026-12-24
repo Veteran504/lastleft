@@ -157,16 +157,17 @@ export function modified(project) {
   });
 }
 
-/** Keeps the handoff folder out of git without touching the project's own .gitignore. */
-export function excludeFromGit(root) {
+export const isIgnored = (root, file) => git(root, ['check-ignore', '-q', '--', file]).ok;
+/** Keeps the handoff folder (or another path) out of git without touching the project's own .gitignore. */
+export function excludeFromGit(root, what = `${DIR}/`) {
   const r = git(root, ['rev-parse', '--git-path', 'info/exclude']);
   if (!r.ok) return false;
   const file = path.resolve(root, r.out.replace(/\r?\n$/, ''));
   try {
     const old = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-    if (!old.split(/\r?\n/).includes(`${DIR}/`)) {
+    if (!old.split(/\r?\n/).includes(what)) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.appendFileSync(file, `${old && !old.endsWith('\n') ? '\n' : ''}${DIR}/\n`);
+      fs.appendFileSync(file, `${old && !old.endsWith('\n') ? '\n' : ''}${what}\n`);
     }
     return true;
   } catch { return false; }

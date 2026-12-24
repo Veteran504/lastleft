@@ -77,3 +77,8 @@ test('without git, build folders are watched; odd command names are refused poli
   const w = world({ git: false }); w.write('build/make.js', '1'); await w.run('rescue'); w.write('build/make.js', '2');
   assert.equal((await w.check()).get('tree').status, 'changed'); assert.match((await w.run('toString')).err, /not a command/);
 });
+test('an edit of part of a line is recognised in the file', async () => {
+  const w = world(); old(w); claude(w).ask('go').edit('src/sum.js', '- b', '+ b, // sum').save(); await w.run('rescue');
+  assert.ok(!/Only \d/.test(w.handoff().statements.find((s) => s.kind === 'file').text)); assert.equal((await w.check()).counts.changed, 0);
+  w.write('src/sum.js', 'export const sum = 1;\n'); assert.match((await w.check()).get('file').evidence, /0 of 1 lines/);
+});

@@ -32,7 +32,9 @@ export function world({ git = true, commit = true } = {}) {
   };
   if (git) {
     w.git('init', '-q', '-b', 'main'); w.git('config', 'core.autocrlf', 'false');
-    if (commit) { w.write('src/sum.js', 'export const sum = (a, b) => a - b;\n'); w.write('README.md', '# Demo\n'); w.git('add', '.'); w.git('commit', '-qm', 'First version'); }
+    if (commit) { w.write('src/sum.js', 'export const sum = (a, b) => a - b;\n'); w.write('README.md', '# Demo\n'); w.git('add', '.');
+      const then = new Date(Date.now() - 2 * 864e5).toISOString();
+      execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'First version'], { cwd: root, env: { ...process.env, GIT_AUTHOR_DATE: then, GIT_COMMITTER_DATE: then } }); }
   }
   return w;
 }

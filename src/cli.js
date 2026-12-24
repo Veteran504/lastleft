@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { plain, plural, time, UserError, writeFileSafe } from './util.js';
-import { DIR, excludeFromGit, openProject } from './git.js';
+import { changeSettings, HOOK_LIMIT, reasonToBrief, settingsFile } from './auto.js';
+import { DIR, excludeFromGit, isIgnored, openProject } from './git.js';
 import { findSessions, isCurrent, openSession, prepare, readerFor } from './readers/index.js';
 import { build, FORMAT } from './build.js';
 import { check, rerun } from './check.js';
@@ -16,6 +17,8 @@ Usage: lastleft <command> [options]
   save     The same, for the session you are in, with your own notes added.
   check    Test every statement in the handoff against the project now.
   resume   Check, then print a short briefing for the next session.
+  setup    Let Claude Code do both by itself: when a session starts and the last one
+           was cut off, it gets the briefing. Changes one settings file.
 
 Options for rescue and save
   --session <id|file>  Use this session instead of the latest one
@@ -30,6 +33,11 @@ Options for check and resume
   --rerun=<S12>        The same for one statement, by its number
   --timeout <seconds>  Time limit for a command that is run again (600)
 
+Options for setup
+  --user               For all your projects, not only this one
+  --show               Print what would be added, and change nothing
+  --remove             Take it out again
+
 Everywhere
   --dir <folder>       The project folder (default: this one)
   --json               Print JSON
@@ -43,27 +51,30 @@ const OPTIONS = {
   session: { type: 'string' }, app: { type: 'string' }, goal: { type: 'string' }, next: { type: 'string' },
   'dead-end': { type: 'string', multiple: true }, note: { type: 'string', multiple: true },
   rerun: { type: 'string' }, timeout: { type: 'string' }, dir: { type: 'string' }, json: { type: 'boolean' },
+  user: { type: 'boolean' }, show: { type: 'boolean' }, remove: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
 };
 const ALLOWED = {
   rescue: ['session', 'app'], save: ['session', 'app', 'goal', 'next', 'dead-end', 'note'],
-  check: ['rerun', 'timeout'], resume: ['rerun', 'timeout'],
+  check: ['rerun', 'timeout'], resume: ['rerun', 'timeout'], setup: ['user', 'show', 'remove'], hook: [],
 };
 
-export async function main(argv, { env = process.env, out = (s) => process.stdout.write(s + '\n'), err = (s) => process.stderr.write(s + '\n') } = {}) {
+export async function main(argv, { env = process.env, out = (s) => process.stdout.write(s + '\n'), err = (s) => process.stderr.write(s + '\n'), input = () => fs.readFileSync(0, 'utf8') } = {}) {
+  if (argv[0] === 'hook') return hook({ env, out, err, input });
   try {
     let args;
     try { args = parseArgs({ args: argv.map((a) => (a === '--rerun' ? '--rerun=tests' : a)), options: OPTIONS, allowPositionals: true }); } catch (e) { throw new UserError(`${e.message.split('. ')[0]}. See "lastleft --help".`); }
     const { values: o, positionals: [cmd, ...rest] } = args;
     if (o.version) { out(JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version); return 0; }
     if (o.help || cmd === 'help' || !cmd) { out(HELP); return cmd || o.help ? 0 : 2; }
-    if (!Object.hasOwn(ALLOWED, cmd)) throw new UserError(`"${cmd}" is not a command. Use rescue, save, check or resume.`);
+    if (!Object.hasOwn(ALLOWED, cmd)) throw new UserError(`"${cmd}" is not a command. Use rescue, save, check, resume or setup.`);
     if (rest.length) throw new UserError(`"${rest[0]}" was not expected after "${cmd}". Put quotes around text with spaces.`);
     for (const k of Object.keys(o)) if (!['dir', 'json', ...ALLOWED[cmd]].includes(k)) throw new UserError(`--${k} does not work with "${cmd}".`);
     const dir = path.resolve(o.dir ?? process.cwd());
     if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new UserError(`There is no folder "${dir}".`);
     await prepare();
     const project = openProject(dir), io = { env, out, err };
+    if (cmd === 'setup') return setup(o, project, io);
     return cmd === 'rescue' || cmd === 'save' ? make(cmd, o, project, io) : verify(cmd, o, project, io);
   } catch (e) {
     if (e instanceof UserError) { err(`lastleft: ${e.message}`); return 2; }
@@ -81,7 +92,7 @@ function chooseSession(cmd, o, project, env, problems) {
   const own = all.filter((r) => isCurrent(r, env));
   // Rescue is run from a new session about an old one; save is run from the session it is about.
   const order = cmd === 'save' ? [...own, ...all.filter((r) => !own.includes(r))] : [...all.filter((r) => !own.includes(r)), ...own];
-  const use = (ref, s, idle = 0) => ({ session: s, others: all.length - 1, own: own.includes(ref), skipped: cmd === 'rescue' && own.length > 0 && !own.includes(ref), idle });
+  const use = (ref, s, idle = 0) => ({ ref, session: s, others: all.length - 1, own: own.includes(ref), skipped: cmd === 'rescue' && own.length > 0 && !own.includes(ref), idle });
   // Trying again after a limit leaves newer sessions in which nothing happened. The work is in an older one.
   let asked = null, idle = 0;
   for (const ref of order.slice(0, 10)) {
@@ -96,10 +107,11 @@ function chooseSession(cmd, o, project, env, problems) {
   return {};
 }
 
-function make(cmd, o, project, { env, out }) {
+/** Builds a handoff and writes it. `choice` is a session that was already chosen. */
+function create(cmd, o, project, env, choice) {
   const problems = [];
   if (!project.git) problems.push(`${project.why}, so branch, commits and uncommitted changes are unknown`);
-  const { session, others, skipped, own, idle } = chooseSession(cmd, o, project, env, problems);
+  const { session, others, skipped, own, idle } = choice ?? chooseSession(cmd, o, project, env, problems);
   const folder = path.join(project.root, DIR), file = path.join(folder, 'handoff.json');
   const now = Date.now();
   let old = null;
@@ -128,6 +140,11 @@ function make(cmd, o, project, { env, out }) {
     writeFileSafe(path.join(folder, 'HANDOFF.md'), handoffText(h));
   } catch (e) { throw new UserError(`The handoff could not be written to ${folder}: ${e.message}`); }
 
+  return { h, file, folder, others, skipped, idle, left };
+}
+
+function make(cmd, o, project, { env, out }) {
+  const { h, file, folder, others, skipped, idle, left } = create(cmd, o, project, env);
   if (o.json) { out(JSON.stringify({ file, ...h }, null, 2)); return 0; }
   out(`Handoff written to ${path.join(folder, 'HANDOFF.md')} with ${plural(h.statements.length, 'statement')}.`);
   out(h.session ? `Session: ${h.session.label} ${h.session.id}, last active ${time(h.session.end)}${others ? ` (the latest of ${others + 1} for this folder; choose another with --session)` : ''}` : 'Session: none; made from the project alone.');
@@ -175,4 +192,46 @@ function verify(cmd, o, project, { env, out, err }) {
     for (const p of extra) out(`Note: ${p}`);
   } else out(briefing(h, results, extra));
   return cmd === 'resume' ? 0 : code;
+}
+
+function setup(o, project, { env, out }) {
+  const file = settingsFile({ user: o.user, root: project.root, env });
+  const r = changeSettings(file, { remove: o.remove, show: o.show });
+  if (o.json) { out(JSON.stringify({ file, action: o.show ? 'nothing' : r.action, hook: r.entry }, null, 2)); return 0; }
+  const where = o.user ? 'all your projects' : project.root;
+  if (o.show) {
+    out(o.remove ? `This would take lastleft's hook out of ${file}.` : `This would go into ${file}:\n\n${JSON.stringify({ hooks: { SessionStart: [r.entry] } }, null, 2)}`);
+    out('\nNothing was changed.');
+    return 0;
+  }
+  if (r.action === 'absent') { out(`lastleft's hook is not in ${file}. Nothing was changed.`); return 0; }
+  if (r.action === 'removed') { out(`lastleft's hook was taken out of ${file}.`); return 0; }
+  // The file names a folder on this computer, so it doesn't belong in the project's history.
+  if (!o.user && project.git && !isIgnored(project.root, file)) excludeFromGit(project.root, '.claude/settings.local.json');
+  out(r.action === 'present' ? `Already set up in ${file}.` : `Set up for ${where}, in ${file}.`);
+  out('From now on, when you start Claude Code here and the last session was cut off, the new one gets the checked briefing. Otherwise nothing happens.');
+  out(`To take it out again: lastleft setup --remove${o.user ? ' --user' : ''}`);
+  return 0;
+}
+
+/** Run by Claude Code when a session starts. Whatever goes wrong here must never disturb that session. */
+async function hook({ env, out, err, input }) {
+  try {
+    const d = JSON.parse(input());
+    if (d.hook_event_name !== 'SessionStart' || d.source !== 'startup' || typeof d.cwd !== 'string') return 0;
+    await prepare();
+    const project = openProject(d.cwd), own = { ...env, CLAUDE_CODE_SESSION_ID: d.session_id };
+    const choice = chooseSession('rescue', {}, project, own, []);
+    let handoff = null;
+    try { handoff = JSON.parse(fs.readFileSync(path.join(project.root, DIR, 'handoff.json'), 'utf8')); } catch { /* none */ }
+    const why = reasonToBrief({ ...choice, handoff, env: own });
+    if (!why) return 0;
+    const { h } = create('rescue', {}, project, own, choice);
+    const text = briefing(h, check(h, project), [], { limit: HOOK_LIMIT - 500 });
+    out(JSON.stringify({
+      systemMessage: `lastleft: ${why} Its checked briefing was given to this session.`,
+      hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: `${why} The tool lastleft wrote the briefing below from its log and from git. If the user asks for something else, do that, and mention the unfinished work in one sentence.\n\n${text}` },
+    }));
+  } catch (e) { if (env.LASTLEFT_DEBUG) err(e.stack); }
+  return 0;
 }

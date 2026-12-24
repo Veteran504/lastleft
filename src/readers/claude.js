@@ -137,6 +137,7 @@ export function read(ref) {
     if (!['user', 'assistant', 'system', 'attachment'].includes(d.type)) return;
     known++;
     const t = Date.parse(d.timestamp);
+    if (typeof d.gitBranch === 'string' && d.gitBranch && d.gitBranch !== 'HEAD' && !d.isSidechain) s.branch = d.gitBranch;
     if (t) { s.start ??= t; if (d.type === 'user' || d.type === 'assistant') s.end = Math.max(s.end ?? 0, t); }
     const cwd = typeof d.cwd === 'string' ? d.cwd : ref.cwd || '.';
     const ask = requestText(d);

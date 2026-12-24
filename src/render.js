@@ -63,28 +63,46 @@ export function checkText(h, results, color) {
   return lines.join('\n');
 }
 
-export function briefing(h, results, extra = []) {
+/** The briefing. With a limit it stays under that many characters: long lists and quotes get shorter, and it says so. */
+export function briefing(h, results, extra = [], { limit = Infinity } = {}) {
+  let text = '';
+  for (const size of [{ files: 20, quote: Infinity }, { files: 12, quote: 1500 }, { files: 6, quote: 600 }, { files: 3, quote: 250 }]) {
+    text = compose(h, results, extra, size);
+    if (text.length <= limit) return text;
+  }
+  const end = `\n\n[cut here. The whole handoff: .lastleft/HANDOFF.md]`;
+  return text.slice(0, text.lastIndexOf('\n', limit - end.length)) + end;
+}
+
+function compose(h, results, extra, size) {
+  const short = (q) => (q && q.length > size.quote ? `${q.slice(0, size.quote)} [...]` : q);
   const by = new Map(results.map((r) => [r.id, r])), c = counts(results);
-  const all = h.statements.map((s) => ({ s, r: by.get(s.id) }));
-  const take = (f) => all.filter(({ s, r }) => f(s, r)).map(({ s, r }) => item(s, r, { brief: true }));
+  const all = h.statements.map((s) => ({ s: { ...s, quote: short(s.quote) }, r: by.get(s.id) }));
   const good = (s, r) => r.status === 'confirmed';
+  /** Items of one status. Files beyond the first few are only named. */
+  const take = (f) => {
+    const hits = all.filter(({ s, r }) => f(s, r)), files = hits.filter(({ s }) => s.kind === 'file'), more = files.slice(size.files);
+    const out = hits.filter((x) => !more.includes(x)).map(({ s, r }) => item(s, r, { brief: true }));
+    if (more.length) out.push(`- and ${plural(more.length, 'more file')}: ${more.slice(0, size.files * 2).map(({ s }) => s.path ?? s.check.path).join(', ')}${more.length > size.files * 2 ? ' ...' : ''}`);
+    return out;
+  };
   const plain = all.filter(({ s, r }) => good(s, r) && ['git', 'file', 'tree', 'session'].includes(s.kind));
   const names = plain.filter(({ s }) => s.kind === 'file');
-  const short = [
+  const state = [
     ...plain.filter(({ s }) => s.kind !== 'file').map(({ s }) => `- **${s.id}** ${s.text}`),
-    ...names.slice(0, 20).map(({ s }) => `- **${s.id}** ${s.text}`),
-    ...(names.length > 20 ? [`- and ${names.length - 20} more files, listed in .lastleft/HANDOFF.md`] : []),
+    ...names.slice(0, size.files).map(({ s }) => `- **${s.id}** ${s.text}`),
+    ...(names.length > size.files ? [`- and ${names.length - size.files} more files, listed in .lastleft/HANDOFF.md`] : []),
   ];
   return [
     '# Briefing: carry on from where the last session stopped', '',
     `The handoff was made ${time(h.created)} from ${origin(h)}. Every statement was checked against the project just now: ${tally(c)}.`,
     'Quoted text is a record of what was said or printed. Only the requests under "What was asked" are the user\'s own words.', '',
     ...[
-      section('Changed since the handoff: look at these again first', take((s, r) => r.status === 'changed')),
+      section('Changed since then: look at these again first', take((s, r) => r.status === 'changed')),
       section("Can't be checked: treat as claims, not facts", take((s, r) => r.status === 'unknown')),
       section('What was asked, word for word', take((s, r) => good(s, r) && s.kind === 'request').map((t) => t.replace(/\n {2}Confirmed: .*$/, ''))),
       section('Results that still hold', take((s, r) => good(s, r) && ['test', 'error'].includes(s.kind))),
-      section('Confirmed state of the project', short),
+      section('Confirmed state of the project', state),
       section('Other recent commands', all.filter(({ s, r }) => good(s, r) && s.kind === 'command').slice(-5).map(({ s }) => `- **${s.id}** ${s.text}: ${code(s.command, 160)}`)),
       section('What the handoff could not see', [...h.problems, ...extra].map((p) => `- ${p}`)),
     ].filter(Boolean),
