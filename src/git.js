@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { sha, slash } from './util.js';
+import { sha, slash, UserError } from './util.js';
 
 export const DIR = '.lastleft';
 const BIG = 64 * 1024 * 1024;
@@ -18,9 +18,9 @@ function git(cwd, args, input) {
 export function openProject(cwd) {
   const r = git(cwd, ['rev-parse', '--show-toplevel']);
   if (r.ok && r.out.trim()) return { root: path.resolve(r.out.replace(/\r?\n$/, '')), git: true };
+  if (!r.missing && git(cwd, ['rev-parse', '--is-inside-git-dir']).out.trim() === 'true') throw new UserError('This is git\'s own folder, or a repository without files. Go to the project\'s folder first.');
   const why = r.missing ? 'git is not installed or not on the PATH'
     : /not a git repository/i.test(r.err) ? 'this folder is not in a git repository'
-    : /must be run in a work tree/i.test(r.err) || r.ok ? 'this is a bare git repository'
     : `git could not read this folder: ${r.err.split('\n')[0]}`;
   return { root: path.resolve(cwd), git: false, why };
 }
@@ -33,7 +33,7 @@ export function gitState(root) {
   const [head = null, ct, subject = ''] = log.ok ? log.out.replace(/\n$/, '').split('\0') : [];
   const paths = git(root, ['rev-parse', ...OPERATIONS.flatMap(([f]) => ['--git-path', f])]).out.split(/\r?\n/);
   const op = OPERATIONS.find((_, i) => paths[i] && fs.existsSync(path.resolve(root, paths[i])));
-  const st = git(root, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--ignore-submodules=dirty']);
+  const st = git(root, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--ignore-submodules=none']);
   if (!st.ok) throw new Error(`git status failed: ${st.err}`);
   const files = new Map();
   for (const e of st.out.split('\0')) {
@@ -62,7 +62,7 @@ export function hashFiles(root, rels, useGit) {
     let st;
     try { st = fs.lstatSync(abs); } catch (e) { out[rel] = e.code === 'ENOENT' || e.code === 'ENOTDIR' ? null : 'unreadable'; continue; }
     if (st.isSymbolicLink()) { try { out[rel] = 'link:' + sha(fs.readlinkSync(abs)); } catch { out[rel] = 'unreadable'; } }
-    else if (st.isDirectory()) out[rel] = 'folder';
+    else if (st.isDirectory()) out[rel] = submodule(abs) ?? 'folder';
     else if (!st.isFile()) out[rel] = 'special';
     else if (st.size > BIG) out[rel] = `big:${st.size}:${Math.round(st.mtimeMs)}`;
     else if (useGit && !path.isAbsolute(rel) && !/[\n\r"]/.test(rel)) batch.push(rel);
@@ -75,6 +75,14 @@ export function hashFiles(root, rels, useGit) {
     else for (const p of batch) { const one = git(root, ['hash-object', '--', p]); out[p] = one.ok ? one.out.trim() : 'unreadable'; }
   }
   return out;
+}
+/** A submodule's fingerprint: its commit, and its uncommitted content if there is any. */
+function submodule(abs) {
+  if (!fs.existsSync(path.join(abs, '.git'))) return null;
+  const head = git(abs, ['rev-parse', 'HEAD']).out.trim(), st = git(abs, ['status', '--porcelain', '-z', '-uall', '--no-renames']);
+  if (!st.ok) return 'unreadable';
+  const files = st.out.split('\0').filter(Boolean).map((e) => e.slice(3));
+  return files.length ? `${head}+${sha(JSON.stringify(hashFiles(abs, files, true)))}` : head;
 }
 function plainHash(abs) { try { return 'sha256:' + sha(fs.readFileSync(abs)); } catch { return 'unreadable'; } }
 

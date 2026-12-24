@@ -63,3 +63,14 @@ test('more files than are listed are still watched', async () => {
   for (let i = 0; i < 75; i++) w.write(`many/f${i}.txt`, 'x');
   assert.equal((await w.check()).get('tree').status, 'changed');
 });
+test('inside git\'s own folder nothing is written', async () => {
+  const w = world(); w.dir = path.join(w.root, '.git');
+  const r = await w.run('rescue'); assert.equal(r.code, 2); assert.match(r.err, /git's own folder/); assert.ok(!fs.existsSync(path.join(w.root, '.git', '.lastleft')));
+});
+test('uncommitted changes inside a submodule are seen, and further ones noticed', async () => {
+  const w = world(), other = world();
+  w.git('-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', other.root, 'sub'); w.git('commit', '-qm', 'sub');
+  w.write('sub/README.md', 'edited\n'); await w.run('rescue');
+  assert.match(st(w, 'file').text, /^sub: a submodule with uncommitted changes inside/); assert.equal((await w.check()).code, 0);
+  w.write('sub/README.md', 'edited again\n'); assert.equal((await w.check()).get('file').status, 'changed');
+});

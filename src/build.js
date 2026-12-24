@@ -75,7 +75,7 @@ export function build({ project, session, notes = [], problems = [], live = fals
     const abs = path.resolve(project.root, f.rel), hash = hashes[f.rel], bits = [];
     if (f.last) bits.push(`edited by ${f.last.by} ${time(f.last.time)}`);
     const word = statusWord(state?.files.get(f.rel));
-    if (word) bits.push(word); else if (hash === null) bits.push('no longer there'); else if (project.git && f.last && !path.isAbsolute(f.rel)) bits.push('no uncommitted changes');
+    if (word) bits.push(/^[0-9a-f]+\+/.test(hash ?? '') ? 'a submodule with uncommitted changes inside' : word); else if (hash === null) bits.push('no longer there'); else if (project.git && f.last && !path.isAbsolute(f.rel)) bits.push('no uncommitted changes');
     let text = `${f.rel}: ${bits.join('; ') || 'changed'}`;
     const check = { type: 'file', path: f.rel, hash };
     if (f.text && typeof hash === 'string') {

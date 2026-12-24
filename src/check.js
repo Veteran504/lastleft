@@ -56,7 +56,7 @@ const CHECKS = {
     if (now === c.hash) return ok(now === null ? 'the file is still absent' : `its content is the same as at the handoff${state && !path.isAbsolute(c.path) ? `; ${statusWord(state.files.get(c.path)) ?? 'committed or unchanged in git'}` : ''}`);
     if (now === null) return changed('the file is gone');
     if (c.hash === null) return changed('the file exists again');
-    if (/^[0-9a-f]+$/.test(c.hash) !== /^[0-9a-f]+$/.test(now)) return unknown('the two fingerprints are of different kinds and cannot be compared');
+    if (/^[0-9a-f]{40}/.test(c.hash) !== /^[0-9a-f]{40}/.test(now)) return unknown('the two fingerprints are of different kinds and cannot be compared');
     const total = c.lines?.length;
     return changed(`its content is different from the handoff${total ? `; ${linesPresent(abs, c.lines)} of ${total} lines from the agent's last edit are there now (${c.present} at the handoff)` : ''}`);
   },
