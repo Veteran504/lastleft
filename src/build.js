@@ -81,7 +81,9 @@ export function build({ project, session, notes = [], problems = [], live = fals
   const outside = [...edits.values()].filter((f) => path.isAbsolute(f.rel));
   const files = [...edits.values()].filter((f) => f.rel && f.rel !== '.lastleft' && !f.rel.startsWith('.lastleft/'))
     .sort((a, b) => Number(path.isAbsolute(a.rel)) - Number(path.isAbsolute(b.rel)) || (b.last?.time ?? 0) - (a.last?.time ?? 0) || (a.rel < b.rel ? -1 : 1));
-  const listed = files.slice(0, MAX.files);
+  // Changes that were there before the session, in files it never touched, are one line together.
+  const before = session?.start ? files.filter((f) => { if (f.last || path.isAbsolute(f.rel)) return false; try { return fs.statSync(path.join(project.root, f.rel)).mtimeMs < session.start - 1000; } catch { return false; } }) : [];
+  const listed = files.filter((f) => !before.includes(f)).slice(0, MAX.files);
   const hashes = hashFiles(project.root, listed.map((f) => f.rel), project.git);
   for (const f of listed) {
     const abs = path.resolve(project.root, f.rel), hash = hashes[f.rel], bits = [];
@@ -104,8 +106,9 @@ export function build({ project, session, notes = [], problems = [], live = fals
     add('file', text, f.last ? from(f.last) : { text: 'git status, when this handoff was made', time: now }, check, { path: f.rel });
   }
   if (snap && project.git) {
-    const n = files.length - listed.length;
-    add('tree', n > 0 ? `${plural(n, 'more file')} changed but not listed here` : files.length > outside.length ? 'No other file differs from the last commit' : 'No file differs from the last commit', { text: 'git status, when this handoff was made', time: now }, { type: 'tree', except: listed.map((f) => f.rel) });
+    const n = files.length - listed.length - before.length;
+    const rest = [n > 0 ? `${plural(n, 'more file')} changed but not listed here` : '', before.length ? `${plural(before.length, 'other file')} already had uncommitted changes before the session: ${list(before.map((f) => f.rel), 4)}` : ''].filter(Boolean).join('. ');
+    add('tree', rest || (files.length > outside.length ? 'No other file differs from the last commit' : 'No file differs from the last commit'), { text: 'git status, when this handoff was made', time: now }, { type: 'tree', except: listed.map((f) => f.rel) });
   } else if (snap) add('tree', `The folder holds ${plural(Object.keys(snap.over).length, 'file')}, fingerprinted for later comparison`, { text: 'the folder itself, when this handoff was made', time: now }, { type: 'tree', except: listed.map((f) => f.rel) });
 
   // --- results of commands ---

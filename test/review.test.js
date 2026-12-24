@@ -82,3 +82,8 @@ test('an edit of part of a line is recognised in the file', async () => {
   assert.ok(!/Only \d/.test(w.handoff().statements.find((s) => s.kind === 'file').text)); assert.equal((await w.check()).counts.changed, 0);
   w.write('src/sum.js', 'export const sum = 1;\n'); assert.match((await w.check()).get('file').evidence, /0 of 1 lines/);
 });
+test('files that were changed before the session, and not touched by it, are one line', async () => {
+  const w = world(); for (let i = 0; i < 9; i++) w.write(`old/f${i}.txt`, 'x'); w.write('README.md', 'mine'); old(w); claude(w).ask('go').edit('src/sum.js', 'a - b', 'a + b').save(); await w.run('rescue');
+  const f = w.handoff().statements; assert.equal(f.filter((s) => s.kind === 'file').length, 1); assert.match(f.find((s) => s.kind === 'tree').text, /^10 other files already had uncommitted changes before the session: README\.md, .* and 6 more$/);
+  assert.equal((await w.check()).counts.changed, 0); w.write('old/f3.txt', 'y'); assert.match((await w.check()).get('tree').evidence, /old\/f3\.txt/);
+});
