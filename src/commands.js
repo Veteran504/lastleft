@@ -39,12 +39,16 @@ const TESTS = [
   /^(?:vitest|jest|mocha|ava|tap|jasmine|karma|pytest|py\.test|tox|nox|rspec|phpunit|ctest|nosetests)(?=\s|$)/,
   /^playwright\s+test\b/, /^cypress\s+run\b/,
   /^(?:python[\d.]*|py)(?:\s+-[A-Za-z]\S*)*?\s+-m\s+(?:pytest|unittest|nose2?|tox)\b/,
-  /^(?:python[\d.]*|py|node|bun|ruby|php|bash|sh)\s+\S*(?:\btests?[\\/]\S+|(?<![\w.-])test[_-][\w.-]+|[\w-]+[._-](?:test|spec|tests)\.\w+)/,
+  // a script that is a test by its name, or the runner of a test folder; not every script that lives in one
+  /^(?:python[\d.]*|py|node|bun|ruby|php|bash|sh)(?:\s+(?!-(?:e|c|p|-eval|-print)\b)-{1,2}[\w-]+(?:=\S+)?)*\s+["']?(?:[^\s"']*[\\/])?(?:test[_-][\w.-]+|[\w-]+[._-](?:test|spec|tests)\.\w+|tests?\.\w+)/,
+  /^(?:python[\d.]*|py|node|bun|ruby|php|bash|sh)(?:\s+(?!-(?:e|c|p|-eval|-print)\b)-{1,2}[\w-]+(?:=\S+)?)*\s+["']?(?:[^\s"']*[\\/])?tests?[\\/](?:[^\s"']*[\\/])?(?:run|all|index|main|runner)[\w-]*\.\w+/,
   /^cargo\s+(?:\+\S+\s+)?(?:test|nextest)\b/, /^go\s+test\b/, /^(?:dotnet|swift|flutter|dart|mix|zig|sbt|lein|rake|make|just|composer|php artisan|xcodebuild|bazel)\s+(?:build\s+)?(?:.*\s)?test\b/,
   /^(?:\.[\\/])?(?:mvnw?|gradlew?)(?:\.cmd|\.bat)?\s(?:.*\s)?(?:test|verify|check)\b/,
 ];
 const strip = (s) => {
-  let t = s.replace(/^[({\s]+/, ''), prev;
+  let t = s.replace(/^[({&\s]+/, '').replace(/^(?:do|then|else|if|while|!)\s+/, ''), prev;
+  // "C:/Program Files/nodejs/node.exe" --test
+  t = t.replace(/^"([^"]+)"|^'([^']+)'/, (m, x, y) => (x ?? y).replace(/^.*[\\/]/, ''));
   do {
     prev = t;
     t = t.replace(/^[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)\s+/, '').replace(/^\$env:\w+\s*=\s*\S+\s*/, '')

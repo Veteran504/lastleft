@@ -6,11 +6,11 @@ import { plain } from '../src/util.js';
 
 const is = (c) => analyse(c).isTest;
 test('recognises test commands', () => {
-  for (const c of ['npm test', 'npm t', 'npm run test:unit -- --watch=false', 'yarn test', 'pnpm --filter web test', 'node --test', 'node --test test/a.test.js', 'npx vitest run', 'npx -y jest', './node_modules/.bin/mocha', 'pytest -q', 'python -m pytest', 'python3 -I -m unittest', 'uv run pytest', 'cargo test', 'go test ./...', 'dotnet test', './gradlew test', 'mvn -q test', 'CI=1 npm test', 'cd web && npm test', 'make test', 'python tests/run.py', 'python test_sum.py', 'node sum.test.js', 'npx playwright test', 'deno test', 'bundle exec rspec'])
+  for (const c of ['npm test', 'npm t', 'npm run test:unit -- --watch=false', 'yarn test', 'pnpm --filter web test', 'node --test', 'node --test test/a.test.js', 'npx vitest run', 'npx -y jest', './node_modules/.bin/mocha', 'pytest -q', 'python -m pytest', 'python3 -I -m unittest', 'uv run pytest', 'cargo test', 'go test ./...', 'dotnet test', './gradlew test', 'mvn -q test', 'CI=1 npm test', 'cd web && npm test', 'make test', 'python tests/run.py', 'python test_sum.py', 'node sum.test.js', 'npx playwright test', 'deno test', 'bundle exec rspec', 'python -I tests/theme_check_test.py', '"C:/Program Files/nodejs/node.exe" --test test/', '& "C:/x/python.exe" -m pytest', 'for i in 1 2; do node --test; done', 'node --no-warnings test/run-all.js', 'python tests/test_all.py', 'node test.js'])
     assert.ok(is(c), c);
 });
 test('does not mistake other commands for tests', () => {
-  for (const c of ['echo "npm test"', 'git commit -m "run npm test"', 'cat test/a.test.js', 'ls test', 'npm install jest', 'npm run build', 'grep -r pytest .', 'git add test', "cat > x <<'E'\nnpm test\nE", '# npm test', 'npm run latest'])
+  for (const c of ['echo "npm test"', 'git commit -m "run npm test"', 'cat test/a.test.js', 'ls test', 'npm install jest', 'npm run build', 'grep -r pytest .', 'git add test', "cat > x <<'E'\nnpm test\nE", '# npm test', 'npm run latest', 'node test/shot.mjs http://127.0.0.1:4380', 'python tests/make_fixtures.py', 'node -e "test/x.test.js"', 'node contest.js', 'python latest.py'])
     assert.ok(!is(c), c);
 });
 test('splits command lines on operators, not inside quotes or heredocs', () => {
