@@ -15,10 +15,10 @@ export const home = (env) => path.join(env.CLAUDE_CONFIG_DIR || path.join(env.LA
 export const currentId = (env) => env.CLAUDE_CODE_SESSION_ID || null;
 
 /** Calls onLine(buffer, offset, complete) for each line without loading the file at once. onLine may return false to stop. */
-function eachLine(file, onLine, start = 0) {
+function eachLine(file, onLine, start = 0, step = 1 << 20) {
   const fd = fs.openSync(file, 'r');
   try {
-    const chunk = Buffer.allocUnsafe(1 << 20);
+    const chunk = Buffer.allocUnsafe(step);
     let parts = [], held = 0, lineStart = start, pos = start, n;
     while ((n = fs.readSync(fd, chunk, 0, chunk.length, pos)) > 0) {
       let from = 0, nl;
@@ -44,12 +44,12 @@ function firstCwd(file) {
     seen += buf.length;
     if (buf.includes('"cwd"')) cwd = parse(buf)?.cwd ?? null;
     return typeof cwd === 'string' ? false : seen < 8e6;
-  });
+  }, 0, 1 << 16);
   return typeof cwd === 'string' ? cwd : null;
 }
 
 /** Saved sessions that were started in the project, newest first. */
-export function find({ accepts, env }) {
+export function find({ accepts, env, since = 0 }) {
   const base = home(env), out = [];
   let dirs;
   try { dirs = fs.readdirSync(base, { withFileTypes: true }).filter((d) => d.isDirectory()); } catch { return []; }
@@ -60,7 +60,7 @@ export function find({ accepts, env }) {
       files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')).map((f) => {
         const full = path.join(dir, f), s = fs.statSync(full);
         return { full, id: f.slice(0, -6), updated: s.mtimeMs, size: s.size };
-      }).filter((f) => f.size > 0).sort((a, b) => b.updated - a.updated);
+      }).filter((f) => f.size > 0 && f.updated >= since).sort((a, b) => b.updated - a.updated);
     } catch { continue; }
     for (const f of files) {
       // "my project" and "my-project" share one of these folders, so each file has to say where it was started.
@@ -91,6 +91,8 @@ export function open(idOrPath, env) {
 const textOf = (content) => (typeof content === 'string' ? content
   : Array.isArray(content) ? content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n') : '');
 
+/** Commands of Claude Code itself: they ask nothing of the agent. */
+const BUILT_IN = new Set('add-dir agents bug clear color compact config context copy cost desktop doctor effort exit export extra-usage fast feedback fork help hooks ide insights install-github-app keybindings login logout mcp memory mobile model output-style passes permissions plugin plugins privacy-settings quit release-notes reload-plugins remote-control rename resume rewind sandbox skills stats status statusline tag tasks terminal-setup theme todos upgrade usage vim voice'.split(' '));
 /** The words a person typed in this record, or null when it isn't a request from them. */
 function requestText(d) {
   let raw = null, images = 0;
@@ -109,7 +111,8 @@ function requestText(d) {
   const cmd = /<command-name>\s*([^<]+?)\s*<\/command-name>/.exec(t);
   if (cmd) t = `${cmd[1].startsWith('/') ? '' : '/'}${cmd[1]} ${/<command-args>([\s\S]*?)<\/command-args>/.exec(t)?.[1] ?? ''}`.trim();
   if (/^<(?:local-command|task-notification|bash-|conversation-checkpoint|system-update|user-memory)/.test(t) || /^\[Request interrupted/.test(t)) return null;
-  if (['/clear', '/exit', '/compact', '/resume', '/model', '/usage', '/login', '/config'].includes(t.split(/\s/)[0])) return null;
+  if (cmd && BUILT_IN.has(cmd[1].replace(/^\//, ''))) return null;
+  if (BUILT_IN.has(/^\/(\S+)/.exec(t)?.[1])) return null;
   if (!t && images) t = `(${images} image${images > 1 ? 's' : ''}, no text)`;
   return t ? plain(t) : null;
 }
@@ -140,14 +143,16 @@ export function read(ref) {
     if (typeof d.gitBranch === 'string' && d.gitBranch && d.gitBranch !== 'HEAD' && !d.isSidechain) s.branch = d.gitBranch;
     if (t) { s.start ??= t; if (d.type === 'user' || d.type === 'assistant') s.end = Math.max(s.end ?? 0, t); }
     const cwd = typeof d.cwd === 'string' ? d.cwd : ref.cwd || '.';
+    if (d.type === 'user' && !d.isSidechain && /^\[Request interrupted/.test(textOf(d.message?.content).trim())) { s.last = 'esc'; return; }
     const ask = requestText(d);
-    if (ask) { add({ type: 'request', text: ask }, d, buf, offset); return; }
+    if (ask) { s.last = 'request'; add({ type: 'request', text: ask }, d, buf, offset); return; }
     if (d.type === 'system') { if (d.bashEditDiff) shellEdits(d.bashEditDiff, cwd, d, buf, offset); return; }
     if (d.isSidechain) return;
     const content = Array.isArray(d.message?.content) ? d.message.content : [];
     if (d.type === 'assistant') {
-      if (d.isApiErrorMessage) { add({ type: 'stop', text: plain(textOf(d.message.content)), limit: d.error === 'rate_limit' }, d, buf, offset); return; }
+      if (d.isApiErrorMessage) { s.last = 'stop'; add({ type: 'stop', text: plain(textOf(d.message.content)), limit: d.error === 'rate_limit' }, d, buf, offset); return; }
       for (const b of content) {
+        if (b?.type === 'text' && b.text?.trim()) s.last = 'say'; else if (b?.type === 'tool_use') s.last = 'tool';
         if (b?.type === 'text' && b.text?.trim()) add({ type: 'say', text: plain(b.text) }, d, buf, offset);
         if (b?.type !== 'tool_use') continue;
         const i = b.input && typeof b.input === 'object' ? b.input : {};
@@ -163,6 +168,7 @@ export function read(ref) {
     }
     for (const b of content) {
       if (b?.type !== 'tool_result') continue;
+      s.last = 'result';
       const o = open.get(b.tool_use_id), r = d.toolUseResult && typeof d.toolUseResult === 'object' ? d.toolUseResult : {};
       open.delete(b.tool_use_id);
       if (r.bashEditDiff) shellEdits(r.bashEditDiff, cwd, d, buf, offset);

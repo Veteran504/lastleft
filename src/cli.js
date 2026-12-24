@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { plain, plural, time, UserError, writeFileSafe } from './util.js';
-import { changeSettings, HOOK_LIMIT, reasonToBrief, settingsFile } from './auto.js';
+import { plain, plural, realOr, slash, time, UserError, writeFileSafe } from './util.js';
+import { changeSettings, HOOK_LIMIT, isRunning, reasonToBrief, settingsFile, SINCE } from './auto.js';
 import { DIR, excludeFromGit, isIgnored, openProject } from './git.js';
 import { findSessions, isCurrent, openSession, prepare, readerFor } from './readers/index.js';
 import { build, FORMAT } from './build.js';
@@ -84,11 +84,11 @@ export async function main(argv, { env = process.env, out = (s) => process.stdou
   }
 }
 
-function chooseSession(cmd, o, project, env, problems) {
+function chooseSession(cmd, o, project, env, problems, auto = null) {
   if (o.app && !['claude', 'claude-code', 'opencode', 'none'].includes(o.app)) throw new UserError('--app must be claude-code, opencode or none.');
   if (o.app === 'none') { problems.push('saved sessions were left out, as asked'); return {}; }
   if (o.session) { const s = readerFor(openSession(o.session, env).app).read(openSession(o.session, env)); return { session: s, others: 0 }; }
-  const all = findSessions({ project, env, app: o.app, problems });
+  const all = findSessions({ project, env, app: o.app, problems, ...auto });
   const own = all.filter((r) => isCurrent(r, env));
   // Rescue is run from a new session about an old one; save is run from the session it is about.
   const order = cmd === 'save' ? [...own, ...all.filter((r) => !own.includes(r))] : [...all.filter((r) => !own.includes(r)), ...own];
@@ -100,6 +100,8 @@ function chooseSession(cmd, o, project, env, problems) {
       const s = readerFor(ref.app).read(ref);
       if (s.events.some((e) => ['say', 'command', 'edit'].includes(e.type)) || (cmd === 'save' && own.includes(ref))) return use(ref, s, idle);
       if (s.events.some((e) => e.type === 'request')) { asked ??= use(ref, s); idle++; }
+      // Someone is already at work here in another window: an automatic briefing would send two agents after one task.
+      if (auto && !own.includes(ref) && isRunning(ref, env)) return {};
     } catch (e) { problems.push(`${readerFor(ref.app).label} session ${ref.id} could not be read (${plain(e.message)})`); }
   }
   if (asked) return asked;
@@ -195,10 +197,11 @@ function verify(cmd, o, project, { env, out, err }) {
 }
 
 function setup(o, project, { env, out }) {
-  const file = settingsFile({ user: o.user, root: project.root, env });
+  // Claude Code reads a project's settings from the folder it is started in.
+  const file = settingsFile({ user: o.user, root: path.resolve(o.dir ?? process.cwd()), env });
   const r = changeSettings(file, { remove: o.remove, show: o.show });
   if (o.json) { out(JSON.stringify({ file, action: o.show ? 'nothing' : r.action, hook: r.entry }, null, 2)); return 0; }
-  const where = o.user ? 'all your projects' : project.root;
+  const where = o.user ? 'all your projects' : path.resolve(o.dir ?? process.cwd());
   if (o.show) {
     out(o.remove ? `This would take lastleft's hook out of ${file}.` : `This would go into ${file}:\n\n${JSON.stringify({ hooks: { SessionStart: [r.entry] } }, null, 2)}`);
     out('\nNothing was changed.');
@@ -207,30 +210,32 @@ function setup(o, project, { env, out }) {
   if (r.action === 'absent') { out(`lastleft's hook is not in ${file}. Nothing was changed.`); return 0; }
   if (r.action === 'removed') { out(`lastleft's hook was taken out of ${file}.`); return 0; }
   // The file names a folder on this computer, so it doesn't belong in the project's history.
-  if (!o.user && project.git && !isIgnored(project.root, file)) excludeFromGit(project.root, '.claude/settings.local.json');
+  if (!o.user && project.git) for (const f of [file, `${file}.before-lastleft`]) if (!isIgnored(project.root, f)) excludeFromGit(project.root, slash(path.relative(realOr(project.root), realOr(f))));
   out(r.action === 'present' ? `Already set up in ${file}.` : `Set up for ${where}, in ${file}.`);
-  out('From now on, when you start Claude Code here and the last session was cut off, the new one gets the checked briefing. Otherwise nothing happens.');
+  if (r.backup) out(`Your settings as they were are in ${r.backup}. Removing the hook deletes that copy.`);
+  out(`From now on, when you start Claude Code ${o.user ? '' : 'in this folder '}and the last session was cut off, or handed over with "lastleft save", the new one gets the checked briefing.`);
   out(`To take it out again: lastleft setup --remove${o.user ? ' --user' : ''}`);
   return 0;
 }
 
 /** Run by Claude Code when a session starts. Whatever goes wrong here must never disturb that session. */
 async function hook({ env, out, err, input }) {
+  if (env.LASTLEFT_QUIET) return 0;
   try {
     const d = JSON.parse(input());
     if (d.hook_event_name !== 'SessionStart' || d.source !== 'startup' || typeof d.cwd !== 'string') return 0;
     await prepare();
     const project = openProject(d.cwd), own = { ...env, CLAUDE_CODE_SESSION_ID: d.session_id };
-    const choice = chooseSession('rescue', {}, project, own, []);
+    const choice = chooseSession('rescue', {}, project, own, [], { since: SINCE(), startedIn: d.cwd });
     let handoff = null;
     try { handoff = JSON.parse(fs.readFileSync(path.join(project.root, DIR, 'handoff.json'), 'utf8')); } catch { /* none */ }
     const why = reasonToBrief({ ...choice, handoff, env: own });
     if (!why) return 0;
-    const { h } = create('rescue', {}, project, own, choice);
-    const text = briefing(h, check(h, project), [], { limit: HOOK_LIMIT - 500 });
+    const { h, left } = create('rescue', {}, project, own, choice);
+    const text = briefing(h, check(h, project), left ? [`${plural(left, 'note')} from an earlier session's handoff, now in ${DIR}/previous`] : [], { limit: HOOK_LIMIT - 500 });
     out(JSON.stringify({
       systemMessage: `lastleft: ${why} Its checked briefing was given to this session.`,
-      hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: `${why} The tool lastleft wrote the briefing below from its log and from git. If the user asks for something else, do that, and mention the unfinished work in one sentence.\n\n${text}` },
+      hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: `${why} The tool lastleft wrote the briefing below from its log and from git. Use it only if the user wants to go on with that work.\n\n${text}` },
     }));
   } catch (e) { if (env.LASTLEFT_DEBUG) err(e.stack); }
   return 0;

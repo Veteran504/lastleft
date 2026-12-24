@@ -59,10 +59,11 @@ export function build({ project, session, notes = [], problems = [], live = fals
     state = gitState(project.root);
     const src = { text: 'git, when this handoff was made', time: now };
     add('git', state.branch ? `The branch is ${state.branch}` : 'No branch is checked out (detached HEAD)', src, { type: 'branch', branch: state.branch });
-    if (session?.branch && state.branch && session.branch !== state.branch) add('git', `The session worked on the branch ${session.branch}`, { app: session.app, text: `${session.label} session ${session.id}` }, { type: 'branch', branch: session.branch });
+    if (session?.branch && session.branch !== state.branch) add('git', `The session worked on the branch ${session.branch}`, { app: session.app, text: `${session.label} session ${session.id}` }, { type: 'branch', branch: session.branch });
     const late = session?.end && state.headTime > session.end + 5000;
-    add('git', state.head ? `The last commit is ${state.head.slice(0, 9)} "${state.subject}"${late ? `, made ${time(state.headTime)}, after the session's last activity` : ''}` : 'There are no commits yet', src, { type: 'head', head: state.head, ...(late && { after: true }) });
-    if (state.operation) add('git', `A ${state.operation} is half finished${state.conflicts.length ? `, with conflicts in ${list(state.conflicts)}` : ' with no conflicted files left'}`, src, { type: 'operation', operation: state.operation, conflicts: state.conflicts });
+    add('git', state.head ? `The last commit is ${state.head.slice(0, 9)} "${state.subject}"${late ? `, and git moved to it ${time(state.headTime)}, after the session's last activity` : ''}` : 'There are no commits yet', src, { type: 'head', head: state.head, ...(late && { after: true }) });
+    const lateOp = session?.end && state.opTime > session.end + 5000;
+    if (state.operation) add('git', `A ${state.operation} is half finished${state.conflicts.length ? `, with conflicts in ${list(state.conflicts)}` : ' with no conflicted files left'}${lateOp ? `. It was started ${time(state.opTime)}, after the session's last activity` : ''}`, src, { type: 'operation', operation: state.operation, conflicts: state.conflicts, ...(lateOp && { after: true }) });
     else if (state.conflicts.length) add('git', `There are unresolved conflicts in ${list(state.conflicts)}`, src, { type: 'operation', operation: null, conflicts: state.conflicts });
   }
   snap = snapshot(project, state);
@@ -89,13 +90,17 @@ export function build({ project, session, notes = [], problems = [], live = fals
     if (word) bits.push(/^[0-9a-f]+\+/.test(hash ?? '') ? 'a submodule with uncommitted changes inside' : word); else if (hash === null) bits.push('no longer there'); else if (project.git && f.last && !path.isAbsolute(f.rel)) bits.push('no uncommitted changes');
     let text = `${f.rel}: ${bits.join('; ') || 'changed'}`;
     const check = { type: 'file', path: f.rel, hash };
+    let written = null;
+    if (hash) { try { written = fs.statSync(abs).mtimeMs; } catch { /* gone */ } }
+    const late = session?.end && written > session.end + 5000;
     if (f.text && typeof hash === 'string') {
       Object.assign(check, findLines(abs, f.text));
       check.present = check.lines.length;
-      if (check.present < check.total) text += check.present ? `. Only ${check.present} of ${check.total} lines from the agent's last edit are in the file, so something changed it later` : ". Nothing of the agent's last edit is in the file, so something changed it later";
-      if (check.present < check.total) check.after = true;
+      if (check.present < check.total) text += `. ${check.present ? `Only ${check.present} of ${check.total} lines from` : 'Nothing of'} the agent's last edit ${check.present ? 'are' : 'is'} in the file, so something changed it ${late || !session?.end ? 'later' : 'before the session ended'}`;
     }
-    if (session?.end && hash) { try { const m = fs.statSync(abs).mtimeMs; if (m > session.end + 5000) { text += `. It was written${f.last ? ' again' : ''} ${time(m)}, after the session's last activity`; check.after = true; } } catch { /* gone */ } }
+    if (late) { text += `. It was written${f.last ? ' again' : ''} ${time(written)}, after the session's last activity`; check.after = true; }
+    // Written by the agent and not there: nobody can say from the log whether the agent took it away.
+    if (hash === null && f.last && !f.last.deleted) check.missing = true;
     add('file', text, f.last ? from(f.last) : { text: 'git status, when this handoff was made', time: now }, check, { path: f.rel });
   }
   if (snap && project.git) {
@@ -117,6 +122,7 @@ export function build({ project, session, notes = [], problems = [], live = fals
     // A deleted file has no time. Unless the session shows it went before this command, nobody can tell.
     const before = new Set(events.slice(0, at).filter((e) => e.type === 'edit').map((e) => relOf(e.file)));
     for (const [f, st] of state?.files ?? []) if (st.includes('D') && !before.has(f) && !files.has(f)) gone.add(f);
+    for (const f of listed) if (f.last && hashes[f.rel] === null && !path.isAbsolute(f.rel) && !files.has(f.rel)) gone.add(f.rel);
     return [...files].filter((f) => f !== '.lastleft' && !f.startsWith('.lastleft/')).sort();
   };
   const result = (kind, text, c, outcome, quote) => add(kind, text, from(c), { type: 'result', command: c.command, cwd: slash(path.relative(root, realOr(c.start)) || '.'), shell: c.shell, outcome, exit: c.exit, changed: changedAfter(c), gone: [...gone] }, { quote, command: c.command });

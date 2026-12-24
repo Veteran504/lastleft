@@ -59,7 +59,7 @@ Paste the briefing into the new session, or tell the new agent: *"Run `lastleft 
 lastleft setup            # or: lastleft setup --user, for all your projects
 ```
 
-From then on, when you start Claude Code and the last session in that folder was cut off (by the usage limit, an error, a closed window), the new session gets the checked briefing by itself. You can simply type "carry on". If the last session ended normally, nothing happens. `lastleft setup --show` prints what it would add to your settings, and `--remove` takes it out again.
+From then on, when you start Claude Code and the last session in that folder was cut off (by the usage limit, an error, a closed window), the new session gets the checked briefing by itself. You can simply type "carry on". The same happens after `lastleft save`, until that session goes on. If the last session simply ended, nothing happens. `lastleft setup --show` prints what it would add to your settings, and `--remove` takes it out again.
 
 **While you still have usage**, you or the agent can add what no log can show:
 
@@ -109,18 +109,20 @@ It doesn't guess. `npm test | tail` hides the exit code of the tests, so unless 
 
 Both formats are undocumented and can change. If one can't be read, you still get a handoff from git, and it says what is missing.
 
-The full path (stop, rescue, break a file, resume, finish in a fresh session) was tried for real on Windows: from Claude Code to Claude Code, from Claude Code to OpenCode, and from OpenCode to OpenCode, where the first session was killed in the middle of a step and the second was told only to run `lastleft resume` and carry on. With `setup`, a new Claude Code session was told only "Please carry on", and finished the work. The automated tests run on Windows, macOS and Linux with made-up sessions.
+The full path (stop, rescue, break a file, resume, finish in a fresh session) was tried for real on Windows: from Claude Code to Claude Code, from Claude Code to OpenCode, and from OpenCode to OpenCode, where the first session was killed in the middle of a step and the second was told only to run `lastleft resume` and carry on. With `setup`, a new Claude Code session (`claude -p`) was told only "Please carry on", and finished the work. The automated tests run on Windows, macOS and Linux with made-up sessions.
 
 ## Privacy
 
 - No network, no AI, no telemetry.
-- Session data is opened read-only. OpenCode's database also holds sign-in details, so `lastleft` may only read the six tables named above. On Node versions that support it, SQLite itself refuses all others.
+- Session data is opened read-only. To see whether a session is still open elsewhere, `lastleft hook` also reads the small `~/.claude/sessions/<number>.json` files, never the key files beside them.
+- `setup` changes one settings file and keeps a copy of the first version beside it (`.before-lastleft`), out of git, until you remove the hook.
+- OpenCode's database also holds sign-in details, so `lastleft` may only read the six tables named above. On Node versions that support it, SQLite itself refuses all others.
 - Likely passwords and keys are replaced by `[hidden]`. This works by pattern and does miss some, so read a handoff before you share it.
 - The handoff contains your own words and command output. It stays in `.lastleft/`.
 
 ## Limits
 
-- `setup` works for Claude Code only. It looks back at most 7 days, adds up to a few seconds to the start of a session when there is something to tell, and nothing noticeable otherwise. The briefing is kept under 9,000 characters.
+- `setup` works for Claude Code only, and for the folder you start it in (or, with `--user`, everywhere). It looks back at most 7 days and stays silent while another window is at work in the project. When there is something to tell, starting a session takes a few seconds longer. The briefing is kept under 9,000 characters. Scripts that call `claude -p` in the same folder can get it too: set `LASTLEFT_QUIET=1` for those.
 - Files that git ignores (`node_modules`, `.env`, build output) aren't watched, so a test result can be "confirmed" although one of those changed. Without git, `node_modules` and Python's cache folders aren't watched either.
 - A changed file is only a reason to look again. Saving a file without changing it after a test run also counts, because the log can't tell the difference. The other way round, a file copied in with an old date after the tests isn't noticed.
 - It lists the last 5 requests, up to 60 files and the last 8 other commands. Work done by subagents is seen through git, not through their logs.

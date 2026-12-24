@@ -8,7 +8,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { inside, norm, realOr, UserError } from '../util.js';
+import { inside, norm, realOr, samePath, UserError } from '../util.js';
 import * as claude from './claude.js';
 import * as opencode from './opencode.js';
 
@@ -18,9 +18,11 @@ export const readerFor = (app) => READERS[app];
 export const prepare = () => opencode.ready();
 
 /** Sessions started in the project (or a folder inside it that isn't its own repository), newest first. */
-export function findSessions({ project, env, app, problems }) {
+export function findSessions({ project, env, app, problems, since, startedIn }) {
   const roots = [...new Set([norm(project.root), norm(realOr(project.root))])];
   const accepts = (dir) => {
+    // Without git nothing says where a project ends, so an automatic briefing sticks to the very folder.
+    if (startedIn && !project.git) return samePath(realOr(dir), realOr(startedIn));
     for (const d of new Set([dir, realOr(dir)])) {
       const root = roots.find((r) => inside(r, d));
       if (!root) continue;
@@ -32,7 +34,7 @@ export function findSessions({ project, env, app, problems }) {
   const out = [];
   for (const [name, r] of Object.entries(READERS)) {
     if (app && (ALIASES[app] ?? app) !== name) continue;
-    try { out.push(...r.find({ accepts, env, problems })); } catch (e) { problems.push(`${r.label} sessions could not be listed (${e.message})`); }
+    try { out.push(...r.find({ accepts, env, problems, since })); } catch (e) { problems.push(`${r.label} sessions could not be listed (${e.message})`); }
   }
   return out.sort((a, b) => b.updated - a.updated);
 }

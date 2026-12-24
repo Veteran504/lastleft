@@ -39,14 +39,14 @@ test('hook: every way of being cut off is named', async () => {
 test('hook: a session handed over with save is briefed, with its notes', async () => {
   const w = world(); old(w); const s = work(w).say('All done for today.').save(); w.env.CLAUDE_CODE_SESSION_ID = s.id;
   await w.run('save', '--next', 'Write the docs'); delete w.env.CLAUDE_CODE_SESSION_ID;
-  const r = await start(w); assert.match(r.systemMessage, /handed over on purpose/); assert.match(text(r), /Write the docs/);
+  const r = await start(w); assert.match(r.systemMessage, /handed over with notes/); assert.match(text(r), /Write the docs/);
 });
 test('what changed between the end of the session and the handoff comes first: files, commits and the branch', async () => {
   const w = world(); old(w); work(w).limit().save();
   let c = await (await w.run('rescue'), w.check()); assert.equal(c.counts.changed, 0);
   w.write('notes.txt', 'mine'); w.git('checkout', '-qb', 'other'); w.git('commit', '-qam', 'someone else');
   await w.run('rescue'); c = await w.check();
-  assert.match(c.get('file', /notes/).evidence, /not as the session left it/); assert.match(c.get('git', /last commit/).evidence, /new since the session stopped/);
+  assert.match(c.get('file', /notes/).evidence, /not as the session left it/); assert.match(c.get('git', /last commit/).evidence, /git moved to it after the session stopped/);
   assert.equal(c.get('git', /worked on the branch main/).status, 'changed'); assert.equal(c.get('file', /sum/).status, 'confirmed'); assert.equal(c.code, 1);
 });
 test('hook: only new sessions, and nothing it is given can disturb one', async () => {
@@ -89,4 +89,50 @@ test('the command written by setup really works in a shell', async () => {
   assert.ok(cmd.includes(bin));
   const r = spawnSync(cmd, { shell: true, encoding: 'utf8', input: JSON.stringify({ session_id: 'n', cwd: w.root, hook_event_name: 'SessionStart', source: 'startup' }), env: { ...process.env, ...w.env, CLAUDE_CONFIG_DIR: '', XDG_DATA_HOME: '' } });
   assert.equal(r.status, 0, r.stderr); assert.match(JSON.parse(r.stdout).systemMessage, /usage limit/);
+});
+
+// --- cases found by review ---
+test('work that is gone is never confirmed, nor are the tests that ran with it', async () => {
+  const w = world(); old(w); claude(w).ask('Write mul').create('src/mul.js', 'export const mul = 1;\n').bash('npm test', { output: '# fail 0' }).limit().save(); fs.unlinkSync(path.join(w.root, 'src/mul.js'));
+  await w.run('rescue'); const c = await w.check();
+  assert.equal(c.get('file', /mul/).status, 'unknown'); assert.match(c.get('file', /mul/).evidence, /the file is not there/); assert.equal(c.get('test').status, 'unknown'); assert.match(c.get('test').evidence, /mul\.js was deleted/);
+});
+test('hook: cut off during any tool, not only commands; Esc and built-in commands are not cut-offs', async () => {
+  for (const name of ['Read', 'Grep', 'Task', 'WebFetch', 'mcp__x__y']) { const w = world(), s = work(w).say('Now I will look.'); s.use(name, {}); s.save(); assert.match((await start(w)).systemMessage, /a step was still running/, name); }
+  const r = world(), s = work(r).say('Now I will look.'); s.result(s.use('Read', {}), 'text').save(); assert.match((await start(r)).systemMessage, /middle of a step/);
+  for (const c of ['context', 'cost', 'status', 'quit', 'rename', 'export', 'help', 'mcp']) { const w = world(); work(w).say('All done.').ask(`<command-name>/${c}</command-name><command-args></command-args>`).save(); assert.equal(await start(w), null, c); }
+  const e = world(); work(e).ask('And this?').ask('[Request interrupted by user]').save(); assert.equal(await start(e), null);
+});
+test('git: a merge, a detached HEAD and a reset after the session are not called confirmed', async () => {
+  const w = world(); old(w); w.git('checkout', '-qb', 'other'); w.write('README.md', '# Other\n'); w.git('commit', '-qam', 'other'); w.git('checkout', '-q', 'main'); w.write('README.md', '# Main\n'); w.git('commit', '-qam', 'main');
+  work(w).limit().save(); w.git('stash', '-q'); assert.throws(() => w.git('merge', 'other')); await w.run('rescue');
+  assert.match((await w.check()).get('git', /merge/).evidence, /started after the session stopped/);
+  const d = world(); work(d).limit().save(); d.git('checkout', '-q', '--detach'); await d.run('rescue'); assert.equal((await d.check()).get('git', /worked on the branch main/).status, 'changed');
+  const z = world(); z.write('README.md', 'two\n'); z.git('commit', '-qam', 'two'); work(z).limit().save(); z.git('stash', '-q'); z.git('reset', '-q', '--hard', 'HEAD~1'); await z.run('rescue'); assert.equal((await z.check()).get('git', /last commit/).status, 'changed');
+});
+test('setup leaves nothing for git to pick up, keeps the first copy, and cleans up after itself', async () => {
+  const w = world(), file = '.claude/settings.local.json', copy = path.join(w.root, `${file}.before-lastleft`); w.write('.claude/tracked.md', 'x'); w.git('add', '.'); w.git('commit', '-qm', 'c');
+  const first = '{\r\n  "env": { "SECRET": "x" }\r\n}\r\n'; w.write(file, first); const r = await w.run('setup'); assert.match(r.out, /as they were are in/);
+  assert.equal(w.git('status', '--porcelain', '-uall'), ''); assert.equal(fs.readFileSync(copy, 'utf8'), first); assert.ok(!/[^\r]\n/.test(fs.readFileSync(path.join(w.root, file), 'utf8')), 'line endings stay');
+  w.write(file, fs.readFileSync(path.join(w.root, file), 'utf8').replace(/lastleft\.js\\" hook/, 'lastleft.js\\" hook || true')); await w.run('setup'); assert.equal(fs.readFileSync(copy, 'utf8'), first);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(w.root, file), 'utf8')).hooks.SessionStart.length, 1);
+  await w.run('setup', '--remove'); assert.ok(!fs.existsSync(copy)); assert.deepEqual(JSON.parse(fs.readFileSync(path.join(w.root, file), 'utf8')), { env: { SECRET: 'x' } });
+});
+test("setup: another tool's hook with a similar name stays; a subfolder gets its own settings", async () => {
+  const w = world(), others = ['node /opt/notlastleft.js hook', 'my-lastleft hook'].map((command) => ({ hooks: [{ type: 'command', command }] }));
+  w.write('.claude/settings.local.json', JSON.stringify({ hooks: { SessionStart: others } })); await w.run('setup'); await w.run('setup', '--remove');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(w.root, '.claude/settings.local.json'), 'utf8')).hooks.SessionStart, others);
+  w.write('packages/a/x.txt', 'x'); w.dir = path.join(w.root, 'packages', 'a'); await w.run('setup'); assert.ok(fs.existsSync(path.join(w.dir, '.claude', 'settings.local.json'))); assert.ok(!w.git('status', '--porcelain', '-uall').includes('packages/a/.claude'));
+});
+test('hook: not for a parent folder without git, not while another window works here, and never when told to be quiet', async () => {
+  const w = world({ git: false }); fs.mkdirSync(path.join(w.root, 'sub')); claude(w, { cwd: path.join(w.root, 'sub') }).ask('sub work').limit().save(); assert.equal(await start(w), null); assert.ok(!fs.existsSync(path.join(w.root, '.lastleft')));
+  const b = world(); work(b).limit().save(); const live = claude(b, { id: 'bbbbbbbb-0000-0000-0000-000000000000', start: Date.now() - 60e3 }).ask('continue'); live.use('Read', {}); live.save();
+  const dir = path.join(b.home, '.claude', 'sessions'); fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, `${process.pid}.json`), JSON.stringify({ pid: process.pid, sessionId: live.id })); assert.equal(await start(b), null);
+  fs.rmSync(dir, { recursive: true }); fs.mkdirSync(dir); assert.ok(await start(b)); b.env.LASTLEFT_QUIET = '1'; assert.equal(await start(b), null);
+});
+test("a formatter that ran during the session is not blamed on someone later; used-up notes don't come back", async () => {
+  const w = world(); old(w); const s = claude(w).ask('go').create('src/mul.js', 'const mul=(a,b)=>a*b\nexport {mul}\n'); w.write('src/mul.js', 'const mul = (a, b) => a * b;\nexport { mul };\n'); w.age('src/mul.js', s.now); s.say('Next, the docs.').limit().save(); await w.run('rescue');
+  const c = await w.check(); assert.equal(c.get('file', /mul/).status, 'confirmed'); assert.match(c.get('file', /mul/).text, /before the session ended/);
+  const v = world(); old(v); const t = work(v, { start: Date.now() - 7200e3 }).say('Paused.').save(); v.env.CLAUDE_CODE_SESSION_ID = t.id; await v.run('save', '--next', 'Write the docs'); delete v.env.CLAUDE_CODE_SESSION_ID; assert.ok(await start(v));
+  const h = path.join(v.root, '.lastleft', 'handoff.json'), j = JSON.parse(fs.readFileSync(h, 'utf8')); for (const x of j.statements) if (x.note) x.note.time = t.now - 3600e3; fs.writeFileSync(h, JSON.stringify(j)); assert.equal(await start(v), null);
 });

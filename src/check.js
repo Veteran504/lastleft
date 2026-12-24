@@ -35,7 +35,7 @@ const recorded = (s) => {
 const CHECKS = {
   branch: needGit((c, { state }) => (state.branch === c.branch ? ok(c.branch ? `git is on ${c.branch}` : 'HEAD is still detached') : changed(state.branch ? `git is now on ${state.branch}` : 'no branch is checked out now'))),
   head: needGit((c, { state, project }) => {
-    if (state.head === c.head && c.after) return changed('it is new since the session stopped');
+    if (state.head === c.head && c.after) return changed('git moved to it after the session stopped');
     if (state.head === c.head) return ok(c.head ? `HEAD is ${c.head.slice(0, 9)}` : 'there are still no commits');
     if (!state.head) return changed('there are no commits now');
     const now = `HEAD is now ${state.head.slice(0, 9)} "${state.subject}"`;
@@ -47,6 +47,7 @@ const CHECKS = {
   }),
   operation: needGit((c, { state }) => {
     const same = state.operation === c.operation && String(state.conflicts) === String(c.conflicts);
+    if (same && c.after) return changed(`it was started after the session stopped, and is still open`);
     if (same) return ok(`${state.operation ? `the ${state.operation} is still open` : 'still so'}${state.conflicts.length ? `; in conflict: ${list(state.conflicts)}` : ''}`);
     if (!state.operation && !state.conflicts.length) return changed('it is finished or was called off; no conflicts are left');
     return changed(state.conflicts.length ? `still in conflict: ${list(state.conflicts)}` : `the ${state.operation} is open but no file is in conflict`);
@@ -54,6 +55,7 @@ const CHECKS = {
   file(c, { project, state, hashes }) {
     const now = hashes[c.path], abs = path.resolve(project.root, c.path), total = c.total ?? c.lines?.length;
     if (c.hash === 'unreadable' || now === 'unreadable') return unknown('the file could not be read');
+    if (now === null && c.missing) return unknown('the file is not there; the log does not show whether the agent deleted it or someone else did');
     if (now === c.hash && c.after) return changed(`it is as it was at the handoff, but not as the session left it${total ? `; ${c.present} of ${total} lines from the agent's last edit are in it` : ''}`);
     if (now === c.hash) return ok(now === null ? 'the file is still absent' : `its content is the same as at the handoff${state && !path.isAbsolute(c.path) ? `; ${statusWord(state.files.get(c.path)) ?? 'committed or unchanged in git'}` : ''}`);
     if (now === null) return changed('the file is gone');

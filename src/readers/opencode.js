@@ -61,7 +61,7 @@ export class Database {
 const using = (file, fn) => { const db = new Database(file); try { return fn(db); } finally { db.close(); } };
 const json = (s) => { try { const v = JSON.parse(s); return v && typeof v === 'object' ? v : null; } catch { return null; } };
 
-export function find({ accepts, env, problems = [] }) {
+export function find({ accepts, env, problems = [], since = 0 }) {
   if (!sqlite) { if (databases(env).length) problems.push('OpenCode sessions were not read: this Node version has no built-in SQLite'); return []; }
   const out = [];
   for (const file of databases(env)) {
@@ -71,7 +71,7 @@ export function find({ accepts, env, problems = [] }) {
         for (const table of ['session_v2', 'session']) {
           for (const r of db.rows(table) ?? []) {
             any = true;
-            if (r.parent_id || typeof r.directory !== 'string' || !accepts(r.directory)) continue;
+            if (r.parent_id || typeof r.directory !== 'string' || Number(r.time_updated) < since || !accepts(r.directory)) continue;
             out.push({ app, id: r.id, cwd: r.directory, updated: Number(r.time_updated) || 0, file, table });
           }
         }
@@ -116,18 +116,21 @@ export function read(ref) {
         last = v2 ? m.seq : at;
         const texts = v2 ? [{ t: d.text, src: mSrc }] : mine.filter((x) => x.p?.type === 'text' && !x.p.synthetic && !x.p.ignored).map((x) => ({ t: x.p.text, src: pSrc(x.row) }));
         const t = plain(texts.map((x) => x.t ?? '').join('\n')).trim();
+        if (t) s.last = 'request';
         if (t) s.events.push({ type: 'request', text: t, time: at, src: texts[0].src });
         continue;
       }
-      if (kind === 'idle' && d.error) { s.events.push({ type: 'stop', text: plain(d.error.message || d.error.type), limit: d.error.status === 429 || /limit/i.test(d.error.type || ''), time: at, src: mSrc }); continue; }
+      if (kind === 'idle' && d.error) { s.last = 'stop'; s.events.push({ type: 'stop', text: plain(d.error.message || d.error.type), limit: d.error.status === 429 || /limit/i.test(d.error.type || ''), time: at, src: mSrc }); continue; }
       if (kind !== 'assistant') continue;
       for (const { row, p } of mine) {
         if (!p) continue;
         const time = p.time?.completed || p.state?.time?.end || Number(row.time_updated) || at;
         if (p.type === 'text' && typeof p.text === 'string' && p.text.trim()) s.events.push({ type: 'say', text: plain(p.text), time, src: pSrc(row) });
-        else if (p.type === 'tool') { try { tool(s, p, time, pSrc(row), ref); } catch (e) { if (!(e instanceof TypeError)) throw e; odd++; } }
+        if (p.type === 'text' && p.text) s.last = 'say'; else if (p.type === 'tool') s.last = 'tool';
+        if (p.type === 'tool') { try { tool(s, p, time, pSrc(row), ref); } catch (e) { if (!(e instanceof TypeError)) throw e; odd++; } }
         if (time) s.end = Math.max(s.end ?? 0, time);
       }
+      if (!v2 && d.error) s.last = 'stop';
       if (!v2 && d.error) s.events.push({ type: 'stop', text: plain(d.error.data?.message || d.error.name || 'error'), limit: d.error.data?.statusCode === 429, time: at, src: mSrc });
     }
   });

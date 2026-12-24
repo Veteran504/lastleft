@@ -32,7 +32,11 @@ export function gitState(root) {
   const log = git(root, ['log', '-1', '--format=%H%x00%ct%x00%s', '--no-show-signature']);
   const [head = null, ct, subject = ''] = log.ok ? log.out.replace(/\n$/, '').split('\0') : [];
   const paths = git(root, ['rev-parse', ...OPERATIONS.flatMap(([f]) => ['--git-path', f])]).out.split(/\r?\n/);
-  const op = OPERATIONS.find((_, i) => paths[i] && fs.existsSync(path.resolve(root, paths[i])));
+  const at = OPERATIONS.findIndex((_, i) => paths[i] && fs.existsSync(path.resolve(root, paths[i]))), op = OPERATIONS[at];
+  let opTime = null;
+  if (op) { try { opTime = fs.statSync(path.resolve(root, paths[at])).mtimeMs; } catch { /* just finished */ } }
+  // The reflog's own dates say when HEAD last moved here, whatever the commit's date is.
+  const moved = /@\{(\d+)[^}]*\}/.exec(git(root, ['reflog', '-1', '--date=unix', '--format=%gd', 'HEAD', '--']).out);
   const st = git(root, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames', '--ignore-submodules=none']);
   if (!st.ok) throw new Error(`git status failed: ${st.err}`);
   const files = new Map();
@@ -42,7 +46,7 @@ export function gitState(root) {
     if (p !== DIR && !p.startsWith(DIR + '/')) files.set(p, e.slice(0, 2));
   }
   const conflicts = [...files].filter(([, c]) => /U|^AA$|^DD$/.test(c)).map(([p]) => p);
-  return { branch: headRef.ok ? headRef.out.trim() : null, head, headTime: ct ? ct * 1000 : null, subject, operation: op ? op[1] : null, conflicts, files };
+  return { branch: headRef.ok ? headRef.out.trim() : null, head, headTime: moved ? moved[1] * 1000 : ct ? ct * 1000 : null, opTime, subject, operation: op ? op[1] : null, conflicts, files };
 }
 
 export function statusWord(code) {
