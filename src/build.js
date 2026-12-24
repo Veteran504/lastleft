@@ -4,7 +4,7 @@ import path from 'node:path';
 import { inside, list, norm, plain, plural, realOr, sha, slash, time } from './util.js';
 import { redact } from './redact.js';
 import { gitState, hashFiles, modified, snapshot, statusWord } from './git.js';
-import { analyse, segments, testOutcome } from './commands.js';
+import { analyse, segments, testOutcome, workFolder } from './commands.js';
 import { readerFor } from './readers/index.js';
 
 export const FORMAT = 1;
@@ -18,7 +18,7 @@ const cutTo = (s, n) => (s.length <= n ? s : `${s.slice(0, n)}\n[cut here: ${s.l
 const lastLines = (s, n = 8) => s.split('\n').map((l) => l.trimEnd()).filter((l) => l.trim()).slice(-n).join('\n').slice(-MAX.quote);
 const same = (c) => c.command.replace(/\s+/g, ' ').trim();
 
-export function build({ project, session, notes = [], problems = [], now = Date.now() }) {
+export function build({ project, session, notes = [], problems = [], live = false, now = Date.now() }) {
   const statements = [];
   const add = (kind, text, source, check, extra = {}) => statements.push({ id: `S${statements.length + 1}`, kind, text, source, check, ...extra });
   const from = (e) => ({ ...e.src, text: readerFor(session.app).where(e.src), time: e.time });
@@ -31,7 +31,7 @@ export function build({ project, session, notes = [], problems = [], now = Date.
     requests.slice(-MAX.requests).forEach((e, i, a) => add('request', i === a.length - 1 ? 'The last request' : 'An earlier request', from(e), { type: 'log' }, { quote: cutTo(e.text, MAX.request), time: e.time }));
     const stop = pick('stop').at(-1), after = stop ? events.slice(events.indexOf(stop) + 1).some((e) => e.type === 'say' || e.type === 'command') : true;
     const text = `The session's last activity was ${time(session.end)}${stop && !after ? `, and it ended with this message: "${stop.text.split('\n')[0].slice(0, 200)}"` : ''}`;
-    add('session', text, { app: session.app, text: `${session.label} session ${session.id}` }, { type: 'session', app: session.app, mark: session.mark });
+    add('session', live ? `This was written from inside the session, ${time(now)}` : text, { app: session.app, text: `${session.label} session ${session.id}` }, { type: 'session', app: session.app, mark: session.mark, live });
     if (!requests.length) problems.push('no request from you was found in the session');
   }
 
@@ -92,17 +92,22 @@ export function build({ project, session, notes = [], problems = [], now = Date.
   } else if (snap) add('tree', `The folder holds ${plural(Object.keys(snap.over).length, 'file')}, fingerprinted for later comparison`, { text: 'the folder itself, when this handoff was made', time: now }, { type: 'tree', except: listed.map((f) => f.rel) });
 
   // --- results of commands ---
-  const commands = pick('command');
-  let mtimes;
+  const all = pick('command').map((c) => Object.assign(c, { start: c.cwd, cwd: workFolder(c.command, c.cwd) }));
+  const here = (c) => inside(root, realOr(c.cwd)), commands = all.filter(here);
+  let mtimes, gone;
   const changedAfter = (c) => {
+    gone = new Set();
     const at = events.indexOf(c), files = new Set(events.slice(at + 1).filter((e) => e.type === 'edit' && inside(root, realOr(e.file))).map((e) => relOf(e.file)));
     mtimes ??= [modified(project)];
     const touched = mtimes[0]?.filter((f) => f.mtime > (c.ended ?? c.time) + 500).map((f) => f.path);
     if (!touched) return null;
     for (const f of touched) files.add(f);
+    // A deleted file has no time. Unless the session shows it went before this command, nobody can tell.
+    const before = new Set(events.slice(0, at).filter((e) => e.type === 'edit').map((e) => relOf(e.file)));
+    for (const [f, st] of state?.files ?? []) if (st.includes('D') && !before.has(f) && !files.has(f)) gone.add(f);
     return [...files].filter((f) => f !== '.lastleft' && !f.startsWith('.lastleft/')).sort();
   };
-  const result = (kind, text, c, outcome, quote) => add(kind, text, from(c), { type: 'result', command: c.command, cwd: slash(path.relative(root, realOr(c.cwd)) || '.'), shell: c.shell, outcome, exit: c.exit, changed: changedAfter(c) }, { quote, command: c.command });
+  const result = (kind, text, c, outcome, quote) => add(kind, text, from(c), { type: 'result', command: c.command, cwd: slash(path.relative(root, realOr(c.start)) || '.'), shell: c.shell, outcome, exit: c.exit, changed: changedAfter(c), gone: [...gone] }, { quote, command: c.command });
   const tests = commands.filter((c) => analyse(c.command).isTest);
   // A run that was cut off says nothing about the code; the last one with a result does.
   const test = tests.findLast((c) => testOutcome(c).outcome !== 'unknown') ?? tests.at(-1);
@@ -112,19 +117,20 @@ export function build({ project, session, notes = [], problems = [], now = Date.
   } else if (session) add('test', 'No test run was found in the session', { text: `${session.label} session ${session.id}` }, { type: 'none' });
 
   const last = new Map();
-  for (const c of commands) last.set(same(c), c);
+  // The same tests with another `| tail` are still the same tests.
+  for (const c of commands) last.set(`${c.cwd} ${analyse(c.command).test ?? same(c)}`, c);
   const isProbe = (c) => /^(?:grep|rg|diff|cmp|which|where|test|\[|ls|find|fc|findstr|cat|head)\b/.test(segments(c.command).at(-1)?.text ?? '');
   const failed = [...last.values()].filter((c) => {
     if (c === test) return false;
-    if (analyse(c.command).isTest) return testOutcome(c).outcome === 'failed' && !tests.slice(tests.indexOf(c) + 1).some((t) => testOutcome(t).outcome === 'passed');
+    if (analyse(c.command).isTest) return testOutcome(c).outcome === 'failed';
     return c.state === 'done' && c.exit > 0 && !isProbe(c);
   });
-  for (const c of failed.slice(-MAX.errors)) result('error', `A command failed ${time(c.ended ?? c.time)} with exit code ${c.exit ?? 'unknown'} and the same command did not succeed later`, c, 'failed', lastLines(c.output));
-  for (const c of commands.filter((x) => x.state === 'open').slice(-2)) add('error', 'A command was started and no result was recorded; the session stopped first', from(c), { type: 'opinion', log: true, why: 'whether it finished is unknown' }, { command: c.command });
+  for (const c of failed.slice(-MAX.errors)) result('error', `A command failed ${time(c.ended ?? c.time)} ${analyse(c.command).isTest ? `(${testOutcome(c).why})` : `with exit code ${c.exit}`} and the same command did not succeed later`, c, 'failed', lastLines(c.output));
+  for (const c of all.filter((x) => x.state === 'open').slice(-2)) add('error', 'A command was started and no result was recorded; the session stopped first', from(c), { type: 'opinion', log: true, why: 'whether it finished is unknown' }, { command: c.command });
   const shown = new Set([test, ...failed]);
-  for (const c of commands.filter((x) => !shown.has(x) && x.state !== 'open').slice(-MAX.commands)) {
+  for (const c of all.filter((x) => !shown.has(x) && x.state !== 'open').slice(-MAX.commands)) {
     const how = c.state === 'done' ? (c.exit === null ? `finished (${c.why})` : `ended with exit code ${c.exit}`) : `has no known result: ${c.why}`;
-    add('command', `Run ${time(c.time)}; it ${how}`, from(c), { type: 'log' }, { command: c.command });
+    add('command', `Run ${time(c.time)}${here(c) ? '' : ` in another folder, ${c.cwd}`}; it ${how}`, from(c), { type: 'log' }, { command: c.command });
   }
 
   problems.push(...(session?.problems ?? []));
@@ -141,14 +147,14 @@ export function build({ project, session, notes = [], problems = [], now = Date.
   };
 }
 
-const NEXT = /^\W*(?:the\s+)?(?:next(?:\s+(?:steps?|up|i|we|is|comes))?\b|remaining\b|still (?:to do|left|open|needs?)|to do\b|todo\b|what(?:'s| is) left)|\b(?:next,? i(?:'ll| will|'m| need)|i(?:'ll| will|'m going to| am going to)|the next step|let me (?:now|next))\b/i;
+const NEXT = /^\W*(?:the\s+)?(?:next(?!\.?js\b)(?:\s+(?:steps?|up|i|we|is|comes))?\b|remaining\b|still (?:to do|left|open|needs?)|to do\b|todo\b|what(?:'s| is) left)|\b(?:next,? i(?:'ll| will|'m| need)|i(?:'ll| will|'m going to| am going to)|the next step|let me (?:now|next))\b/i;
 /** The latest passage where the agent itself says what comes next, quoted. Otherwise its last words, marked as such. */
 export function nextStep(events) {
   const says = events.filter((e) => e.type === 'say');
   if (!says.length) return null;
   for (const e of says.slice(-6).reverse()) {
     const lines = e.text.split('\n');
-    const i = lines.findLastIndex((l) => NEXT.test(l.replace(/\u2019/g, "'")));
+    const i = lines.findLastIndex((l) => { const t = l.replace(/\u2019/g, "'"); return NEXT.test(t) && !/\b(?:if|when|whenever|once|unless)\b[^.]*\bi(?:'ll| will)\b|\b(?:tell|let) me (?:know|if)\b/i.test(t); });
     if (i < 0) continue;
     let j = i + 1;
     // A heading or a line ending in ":" introduces a list: take the list too.

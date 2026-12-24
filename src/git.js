@@ -78,7 +78,7 @@ export function hashFiles(root, rels, useGit) {
 }
 function plainHash(abs) { try { return 'sha256:' + sha(fs.readFileSync(abs)); } catch { return 'unreadable'; } }
 
-const SKIP = new Set(['.git', 'node_modules', DIR, '.venv', 'venv', '__pycache__', '.cache', 'dist', 'build', 'target', '.next']);
+const SKIP = new Set(['.git', 'node_modules', DIR, '.venv', 'venv', '__pycache__', '.cache']);
 const MAX_WALK = 3000;
 /** Files of a folder without git, or null when there are too many to fingerprint. */
 export function walk(root) {

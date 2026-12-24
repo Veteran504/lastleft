@@ -2,11 +2,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { plain, sha } from '../util.js';
+import { plain as strip, sha } from '../util.js';
+import { redact } from '../redact.js';
 
 export const app = 'claude-code';
 export const label = 'Claude Code';
 const TAIL = 16000;
+/** Hidden before anything is cut short: half a key no longer looks like one. */
+const plain = (s) => redact(strip(s));
 
 export const home = (env) => path.join(env.CLAUDE_CONFIG_DIR || path.join(env.LASTLEFT_HOME || os.homedir(), '.claude'), 'projects');
 export const currentId = (env) => env.CLAUDE_CODE_SESSION_ID || null;
@@ -59,12 +62,11 @@ export function find({ accepts, env }) {
         return { full, id: f.slice(0, -6), updated: s.mtimeMs, size: s.size };
       }).filter((f) => f.size > 0).sort((a, b) => b.updated - a.updated);
     } catch { continue; }
-    let folder;
     for (const f of files) {
-      // Every session in one of these folders was started in the same place; the first readable one says where.
-      if (folder === undefined) { try { folder = firstCwd(f.full) ?? undefined; } catch { /* unreadable: try the next */ } }
-      if (folder === undefined) continue;
-      if (!accepts(folder)) break;
+      // "my project" and "my-project" share one of these folders, so each file has to say where it was started.
+      let folder = null;
+      try { folder = firstCwd(f.full); } catch { /* unreadable */ }
+      if (!folder || !accepts(folder)) continue;
       out.push({ app, id: f.id, cwd: folder, updated: f.updated, file: f.full });
     }
   }
@@ -208,13 +210,17 @@ export function recheck(src) {
   } finally { fs.closeSync(fd); }
 }
 
-/** How many requests the person made after the mark, or null when the log is gone. */
-export function requestsAfter(mark) {
+/** What was recorded after the mark: {requests, activity}, or null when the log is gone. */
+export function since(mark) {
   try {
     if (fs.statSync(mark.file).size < mark.offset) return null;
-    let n = 0;
-    eachLine(mark.file, (buf) => { const d = parse(buf); if (d && requestText(d)) n++; }, mark.offset);
-    return n;
+    let requests = 0, activity = 0;
+    eachLine(mark.file, (buf) => {
+      const d = parse(buf);
+      if (d && requestText(d)) requests++;
+      if (d && !d.isMeta && !d.isApiErrorMessage && (d.type === 'assistant' || d.type === 'user')) activity++;
+    }, mark.offset);
+    return { requests, activity };
   } catch { return null; }
 }
 export const where = (src) => `${label} session file, line ${src.line}`;

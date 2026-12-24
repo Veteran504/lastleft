@@ -13,9 +13,12 @@ const RULES = [
   [/([a-z][a-z0-9+.-]*:\/\/[^\s/:@]*:)[^\s/@]+@/gi, `$1${HIDE}@`],
   // --password hunter2, -p is too ambiguous to touch
   [/(--?(?:password|passwd|token|secret|api[-_]?key)(?:\s+|=))("[^"]*"|'[^']*'|[^\s"']+)/gi, `$1${HIDE}`],
-  // NAME_TOKEN=value, "apiKey": "value", password: value
-  [/((?:[A-Za-z0-9]+[_-])*(?:password|passwd|passphrase|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|credentials?)["']?\s*(?:=|:)\s*)("[^"\n]{3,}"|'[^'\n]{3,}'|(?!\s)(?:(?!\[hidden\])[^\s"',;]){4,})/gi,
-    (m, name, value) => (/^["']?(?:\$|%|process\.|os\.|env\b|true|false|null|undefined|none\b)/i.test(value) ? m : `${name}${HIDE}`)],
+  [/(\s(?:-u|--user)[ =]?["']?[^\s:"']+:)[^\s"']+/g, `$1${HIDE}`],
+  // NAME_TOKEN=value, "apiKey": "value", \"password\":\"value\", password: value
+  [/((?:[A-Za-z0-9]+[_-])*(?:password|passwd|passphrase|pwd|(?<=[_-])pass|secret(?:[_-]?key)?|token|api[_-]?key|(?:access|private|encryption|signing)[_-]?key|client[_-]?secret|credentials?)(?:\\?["'])?\s*(?:=|:)\s*)(\\"[^\n]*?\\"|"[^"\n]{3,}"|'[^'\n]{3,}'|(?!\s)(?:(?!\[hidden\])[^\s"'\\]){4,})/gi,
+    (m, name, value) => (/^\\?["']?(?:\$|%|process\.|os\.|env\b|true\b|false\b|null\b|undefined\b|none\b)/i.test(value) ? m : `${name}${HIDE}`)],
+  // the middle of a key whose first line is missing
+  [/(?:^[ \t]*[A-Za-z0-9+/]{60,}={0,2}[ \t]*(?:\n|$)){2,}(?:^[ \t]*[A-Za-z0-9+/]{1,76}={0,2}[ \t]*(?:\n|$))?/gm, `${HIDE}\n`],
 ];
 
 export function redact(text) {

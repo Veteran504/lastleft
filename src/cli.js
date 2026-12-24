@@ -37,7 +37,7 @@ Everywhere
 
 Handoffs are kept in ${DIR}/ and out of git. Reads Claude Code and OpenCode sessions
 without changing them. Uses no AI and no network.
-Exit codes: 0 fine, 1 something changed since the handoff, 2 it could not be done.`;
+Exit codes: 0 fine, 2 it could not be done; check also gives 1 when something changed.`;
 
 const OPTIONS = {
   session: { type: 'string' }, app: { type: 'string' }, goal: { type: 'string' }, next: { type: 'string' },
@@ -57,7 +57,7 @@ export async function main(argv, { env = process.env, out = (s) => process.stdou
     const { values: o, positionals: [cmd, ...rest] } = args;
     if (o.version) { out(JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version); return 0; }
     if (o.help || cmd === 'help' || !cmd) { out(HELP); return cmd || o.help ? 0 : 2; }
-    if (!(cmd in ALLOWED)) throw new UserError(`"${cmd}" is not a command. Use rescue, save, check or resume.`);
+    if (!Object.hasOwn(ALLOWED, cmd)) throw new UserError(`"${cmd}" is not a command. Use rescue, save, check or resume.`);
     if (rest.length) throw new UserError(`"${rest[0]}" was not expected after "${cmd}". Put quotes around text with spaces.`);
     for (const k of Object.keys(o)) if (!['dir', 'json', ...ALLOWED[cmd]].includes(k)) throw new UserError(`--${k} does not work with "${cmd}".`);
     const dir = path.resolve(o.dir ?? process.cwd());
@@ -94,17 +94,19 @@ function chooseSession(cmd, o, project, env, problems) {
 function make(cmd, o, project, { env, out }) {
   const problems = [];
   if (!project.git) problems.push(`${project.why}, so branch, commits and uncommitted changes are unknown`);
-  const { session, others, skipped } = chooseSession(cmd, o, project, env, problems);
+  const { session, others, skipped, own } = chooseSession(cmd, o, project, env, problems);
   const folder = path.join(project.root, DIR), file = path.join(folder, 'handoff.json');
   const now = Date.now();
   let old = null;
   try { old = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* none, or damaged */ }
   // Notes can't be rebuilt from a log, so a later handoff of the same session keeps them.
-  const kept = old?.format === FORMAT && old.session && old.session.id === session?.id ? old.statements.filter((s) => s.note).map((s) => s.note) : [];
+  const noted = old?.format === FORMAT && Array.isArray(old.statements) ? old.statements.filter((s) => s.note).map((s) => s.note) : [];
+  const kept = (old?.session?.id ?? null) === (session?.id ?? null) ? noted : [];
+  const left = noted.length - kept.length;
   const given = [['goal', o.goal], ['next', o.next], ...(o['dead-end'] ?? []).map((t) => ['dead', t]), ...(o.note ?? []).map((t) => ['note', t])].filter(([, t]) => t?.trim()).map(([kind, text]) => ({ kind, text: text.trim(), time: now }));
   const single = new Set(given.map((n) => n.kind).filter((k) => k === 'goal' || k === 'next'));
   const notes = [...kept.filter((n) => !single.has(n.kind) && !given.some((g) => g.text === n.text)), ...given];
-  const h = build({ project, session, notes, problems, now });
+  const h = build({ project, session, notes, problems, live: cmd === 'save' && Boolean(own), now });
   for (const s of h.statements) if (s.note) s.note = { ...s.note, text: s.quote };
 
   try {
@@ -127,6 +129,7 @@ function make(cmd, o, project, { env, out }) {
   if (skipped) out('The session you are running this in was left out. Use "lastleft save" to hand that one over.');
   const brief = (kind, name) => { const s = h.statements.find((x) => x.kind === kind); if (s) out(`${name}: ${s.text}${s.quote && kind !== 'test' ? `: "${s.quote.replace(/\s+/g, ' ').slice(0, 140)}"` : ''}`); };
   brief('test', 'Tests'); brief('next', 'Next');
+  if (left) out(`Note: ${plural(left, 'note')} from the handoff of another session ${left > 1 ? 'were' : 'was'} not carried over; the old handoff is in ${DIR}/previous.`);
   for (const p of h.problems) out(`Note: ${p}`);
   out('\nIn the next session, run: lastleft resume');
   return 0;

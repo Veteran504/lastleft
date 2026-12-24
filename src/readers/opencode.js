@@ -4,12 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { plain, sha } from '../util.js';
+import { plain as strip, sha } from '../util.js';
+import { redact } from '../redact.js';
 
 export const app = 'opencode';
 export const label = 'OpenCode';
 export const TABLES = Object.freeze(['session_v2', 'session_message', 'session_part', 'session', 'message', 'part']);
 const TAIL = 16000;
+/** Hidden before anything is cut short: half a key no longer looks like one. */
+const plain = (s) => redact(strip(s));
 
 let sqlite;
 async function driver() {
@@ -33,6 +36,8 @@ export class Database {
     // Without a WAL file nothing is waiting to be merged, and "immutable" keeps SQLite from creating side files.
     let live = false;
     try { live = fs.statSync(`${file}-wal`).size > 0; } catch { /* no WAL */ }
+    // A WAL without its index means a crash. Reading it would make SQLite create a file next to OpenCode's own.
+    if (live && !fs.existsSync(`${file}-shm`)) throw new Error('OpenCode did not close it properly; start OpenCode once, then try again');
     const url = pathToFileURL(file);
     if (!live) url.searchParams.set('immutable', '1');
     this.db = new sqlite.DatabaseSync(live ? file : url, { readOnly: true, timeout: 5000 });
@@ -126,7 +131,7 @@ export function read(ref) {
       if (!v2 && d.error) s.events.push({ type: 'stop', text: plain(d.error.data?.message || d.error.name || 'error'), limit: d.error.data?.statusCode === 429, time: at, src: mSrc });
     }
   });
-  s.mark = { file: ref.file, table: ref.table, id: ref.id, after: last };
+  s.mark = { file: ref.file, table: ref.table, id: ref.id, after: last, end: s.end };
   if (bad) s.problems.push(`${bad} damaged record${bad > 1 ? 's' : ''} in OpenCode's database could not be read`);
   if (!s.events.length) s.problems.push('the OpenCode session has no records this version understands');
   return s;
@@ -170,13 +175,15 @@ export function recheck(src) {
   if (!sqlite || !fs.existsSync(src.file)) return 'missing';
   try { return using(src.file, (db) => { const r = db.rows(src.table, src.key)?.[0]; return !r ? 'missing' : stamp(r) === src.sha ? 'same' : 'different'; }); } catch { return 'missing'; }
 }
-export function requestsAfter(mark) {
+export function since(mark) {
   if (!sqlite || !fs.existsSync(mark.file)) return null;
   try {
     return using(mark.file, (db) => {
       const v2 = mark.table === 'session_v2';
       if (!db.rows(mark.table, { id: mark.id })?.length) return null;
-      return db.rows(v2 ? 'session_message' : 'message', { session_id: mark.id }).filter((m) => (v2 ? m.type === 'user' && m.seq > mark.after : json(m.data)?.role === 'user' && m.time_created > mark.after)).length;
+      const messages = db.rows(v2 ? 'session_message' : 'message', { session_id: mark.id }) ?? [], parts = db.rows(v2 ? 'session_part' : 'part', { session_id: mark.id }) ?? [];
+      const requests = messages.filter((m) => (v2 ? m.type === 'user' && m.seq > mark.after : json(m.data)?.role === 'user' && m.time_created > mark.after)).length;
+      return { requests, activity: requests + parts.filter((p) => p.time_created > mark.end).length };
     });
   } catch { return null; }
 }

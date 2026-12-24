@@ -3,7 +3,7 @@
  *  open(id, env)                  one session by ID
  *  read(ref)                      {events, start, end, problems, mark, ...}
  *  recheck(src)                   is a record still there: same | different | missing
- *  requestsAfter(mark)            requests made after the handoff, or null
+ *  since(mark)                    {requests, activity} recorded after the handoff, or null
  *  where(src)                     a readable name for a source
  */
 import fs from 'node:fs';

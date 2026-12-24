@@ -1,4 +1,5 @@
 /** What a recorded command line was, and what its recorded result does and doesn't prove. */
+import path from 'node:path';
 
 /** Splits a command line into [{text, sep}] where sep is the operator after it. Understands quotes and heredocs. */
 export function segments(cmd) {
@@ -51,7 +52,8 @@ const strip = (s) => {
   } while (t !== prev);
   return t.replace(/^(\S*[\\/])?(vitest|jest|mocha|pytest|phpunit|rspec|python[\d.]*|node)(\.exe|\.cmd)?(?=\s|$)/, '$2');
 };
-export const isTestSegment = (text) => TESTS.some((re) => re.test(strip(text)));
+const NO_RUN = /\s(?:--collect-only|--co|--list(?:-?tests?)?|--listTests|--no-run|--help|-h|--version|-list(?:[= ]\S+)?)(?=\s|$)/i;
+export const isTestSegment = (text) => !NO_RUN.test(text) && TESTS.some((re) => re.test(strip(text)));
 
 /** Is this a test run, and does the exit code of the whole line belong to the tests? */
 export function analyse(cmd) {
@@ -72,6 +74,7 @@ export function testSummary(output) {
   const num = (re, l) => { const m = re.exec(l); return m ? Number(m[1].replace(/,/g, '')) : null; };
   const rules = [
     // node:test, TAP
+    (l) => (/^not ok\b(?!.*#\s*(?:todo|skip))/i.test(l) ? true : null),
     (l) => { const n = num(/^(?:#|ℹ)\s*fail\s+(\d+)$/, l); return n === null ? null : n > 0; },
     // jest, vitest, playwright, pytest, mocha: "2 failed, 3 passed", "3 passing"
     (l) => {
@@ -84,7 +87,7 @@ export function testSummary(output) {
     (l) => (/^FAILED \((?:failures|errors)/.test(l) ? true : /^OK(?: \(.*\))?$/.test(l) ? false : null),
     // cargo, go, dotnet
     (l) => (/^test result: FAILED/.test(l) || /^FAIL(?:\s|$)/.test(l) || /^Failed!/.test(l) ? true
-      : /^test result: ok/.test(l) || /^ok\s+\S+/.test(l) || /^Passed!/.test(l) ? false : null),
+      : /^test result: ok/.test(l) || /^ok\s+\S+\s+(?:[\d.]+s|\(cached\))/.test(l) || /^Passed!/.test(l) ? false : null),
   ];
   let best = null;
   for (const rule of rules) {
@@ -96,6 +99,18 @@ export function testSummary(output) {
     if (best) return best;
   }
   return null;
+}
+
+/** The folder a command line really worked in: a plain leading `cd folder` counts. */
+export function workFolder(cmd, cwd) {
+  let dir = cwd;
+  for (const s of segments(cmd)) {
+    const m = /^(?:cd|pushd|Set-Location)\s+(?:"([^"]+)"|'([^']+)'|([^\s"']+))$/.exec(s.text), to = m && (m[1] ?? m[2] ?? m[3]);
+    if (!to) break;
+    if (/[$`~*]|^-/.test(to)) return dir;
+    dir = path.resolve(dir, process.platform === 'win32' ? to.replace(/^\/([a-z])(?=\/|$)/i, '$1:/') : to);
+  }
+  return dir;
 }
 
 /** What the record says about the result: {outcome: passed|failed|unknown, why}. Never more than the record shows. */

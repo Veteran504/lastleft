@@ -106,13 +106,13 @@ The full path (stop, rescue, break a file, resume, finish in a fresh session) wa
 
 - No network, no AI, no telemetry.
 - Session data is opened read-only. OpenCode's database also holds sign-in details, so `lastleft` may only read the six tables named above. On Node versions that support it, SQLite itself refuses all others.
-- Likely passwords and keys are replaced by `[hidden]`. This works by pattern and can miss some, so read a handoff before you share it.
+- Likely passwords and keys are replaced by `[hidden]`. This works by pattern and does miss some, so read a handoff before you share it.
 - The handoff contains your own words and command output. It stays in `.lastleft/`.
 
 ## Limits
 
-- Files that git ignores (`node_modules`, `.env`, build output) aren't watched, so a test result can be "confirmed" although one of those changed.
-- A changed file is only a reason to look again. Saving a file without changing it after a test run also counts, because the log can't tell the difference.
+- Files that git ignores (`node_modules`, `.env`, build output) aren't watched, so a test result can be "confirmed" although one of those changed. Without git, `node_modules` and Python's cache folders aren't watched either.
+- A changed file is only a reason to look again. Saving a file without changing it after a test run also counts, because the log can't tell the difference. The other way round, a file copied in with an old date after the tests isn't noticed.
 - It lists the last 5 requests, up to 60 files and the last 8 other commands. Work done by subagents is seen through git, not through their logs.
 - If you rewound a Claude Code conversation, requests from the abandoned part can still be listed.
 

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { inside, list, plain, plural, realOr } from './util.js';
+import { redact } from './redact.js';
 import { commitsBetween, diffSnapshots, gitState, hashFiles, snapshot, statusWord } from './git.js';
 import { linesPresent } from './build.js';
 import { testOutcome } from './commands.js';
@@ -66,15 +67,17 @@ const CHECKS = {
   },
   log(c, x, s) { const r = recorded(s); return r.good ? ok(r.text) : unknown(r.text); },
   session(c) {
-    const n = readerFor(c.app)?.requestsAfter(c.mark) ?? null;
-    if (n === null) return unknown('the session record is gone or was rewritten');
-    return n ? changed(`the session went on after this handoff, with ${plural(n, 'more request')}; make a new one with "lastleft rescue"`) : ok('nothing was asked in it after this handoff');
+    const r = readerFor(c.app)?.since(c.mark) ?? null, n = r?.requests;
+    if (r === null) return unknown('the session record is gone or was rewritten');
+    if (!n && !c.live && r.activity) return changed('the session carried on by itself after this handoff; make a new one with "lastleft rescue"');
+    return n ? changed(`the session went on after this handoff, with ${plural(n, 'more request')}; make a new one with "lastleft rescue"`) : ok(c.live ? 'nothing was asked in it after this handoff' : 'nothing was recorded in it after this handoff');
   },
   result(c, { diff }) {
     if (c.outcome === 'unknown') return unknown('the record does not show whether it passed; run it again to find out');
     if (!c.changed || !diff) return unknown('it is not known whether files changed after it ran; run it again to find out');
     const files = [...new Set([...c.changed, ...diff])];
     return files.length ? changed(`${list(files)} changed after it ran, so this result may no longer be true; run it again`)
+      : c.gone?.length ? unknown(`${list(c.gone)} ${c.gone.length > 1 ? 'were' : 'was'} deleted, and it is not known whether that was before or after it ran; run it again to find out`)
       : ok('no project file has changed since it ran');
   },
   opinion(c, x, s) {
@@ -108,7 +111,7 @@ export function rerun(statement, project, { timeout, say }) {
   delete env.NODE_TEST_CONTEXT;
   const r = spawnSync(sh.file, [...sh.args, c.command], { cwd, env, encoding: 'utf8', timeout: timeout * 1000, maxBuffer: 1 << 28, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   if (r.error) return unknown(r.error.code === 'ETIMEDOUT' ? `run again now, but stopped after ${timeout} seconds` : `it could not be started: ${plain(r.error.message)}`);
-  const output = plain(`${r.stdout}\n${r.stderr}`);
+  const output = redact(plain(`${r.stdout}\n${r.stderr}`));
   const got = statement.kind === 'test' ? testOutcome({ command: c.command, state: 'done', exit: r.status, output }) : { outcome: r.status === 0 ? 'passed' : 'failed', why: `exit code ${r.status}` };
   const tail = output.split('\n').filter((l) => l.trim()).slice(-8).join('\n').slice(-700);
   if (got.outcome === 'unknown') return { ...unknown(`run again now, but the result is unclear: ${got.why}`), output: tail, ran: true };
