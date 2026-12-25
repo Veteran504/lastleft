@@ -53,7 +53,7 @@ test('"Not resolved" holds failures, not answers and not what was solved in anot
   fail('pytest tests/test_calc.py -x'); fail(`cd "${w.root}" && npm run build`); fail('npm run lint 2>&1 | tail -5'); for (const c of ['command -v poetry', 'python3 -c "import pandas"', 'git show HEAD:nope.js', 'sed -n 1,5p nope', 'node -e "require(\'x\')"']) fail(c); fail('npm run deploy');
   s.bash('pytest', { output: '3 passed in 0.1s' }).bash('npm run build').bash('npm run lint').save(); await w.run('rescue');
   assert.deepEqual(w.handoff().statements.filter((x) => x.kind === 'error').map((x) => x.command), ['npm run deploy']);
-  assert.equal(essence('cd /x && FOO=1 npm run a 2>&1 | tail -3'), 'FOO=1 npm run a'); assert.ok(covers('npm test', 'npm test -- a.test.js')); assert.ok(!covers('npm run test:unit', 'npm run test:e2e')); assert.ok(isProbe('git status | head')); assert.ok(!isProbe('git push'));
+  assert.equal(essence('cd /x && FOO=1 npm run a 2>&1 | tail -3'), 'FOO=1 npm run a'); assert.equal(essence('S="C:/my folder"; cd "$S" && npm run a'), 'npm run a'); assert.ok(covers('npm test', 'npm test -- a.test.js')); assert.ok(!covers('npm run test:unit', 'npm run test:e2e')); assert.ok(isProbe('git status | head')); assert.ok(!isProbe('git push'));
 });
 test('old failures come last in the briefing, and are not called confirmed results', async () => {
   const w = world(); old(w); claude(w).ask('go').bash('npm run deploy', { exit: 1, output: 'denied' }).edit('src/sum.js', 'a - b', 'a + b').save(); await w.run('rescue');

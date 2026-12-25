@@ -107,7 +107,7 @@ export function testSummary(output) {
 
 const FILTER = /^(?:tail|head|grep|egrep|rg|tee|cat|sed|awk|wc|sort|uniq|less|more|cut|tr|findstr|Select-Object|Select-String|Out-String|Out-File)(?=\s|$)/i;
 /** The segments that do the work: no leading `cd`, no output filters, no echo. */
-export const core = (segs) => segs.map((s, i) => ({ ...s, i })).filter((s) => !/^(?:cd|pushd|Set-Location|set|export|echo|printf)(?=\s|$)/.test(s.text) && !(s.i && segs[s.i - 1].sep === '|' && FILTER.test(s.text)));
+export const core = (segs) => segs.map((s, i) => ({ ...s, i })).filter((s) => !/^(?:cd|pushd|Set-Location|set|export|echo|printf)(?=\s|$)|^\w+=(?:"[^"]*"|'[^']*'|\S*)$/.test(s.text) && !(s.i && segs[s.i - 1].sep === '|' && FILTER.test(s.text)));
 /** The command without what doesn't change its meaning. */
 export function essence(cmd) {
   const segs = segments(cmd), out = core(segs);
