@@ -5,7 +5,7 @@ import { plain, plural, realOr, slash, time, UserError, writeFileSafe } from './
 import { changeSettings, cutOff, HOOK_LIMIT, isRunning, reasonToBrief, settingsFile, SINCE } from './auto.js';
 import { DIR, excludeFromGit, isIgnored, openProject } from './git.js';
 import { findSessions, isCurrent, openSession, prepare, readerFor } from './readers/index.js';
-import { build, FORMAT } from './build.js';
+import { build, FORMAT, nextStep } from './build.js';
 import { bare, segments } from './commands.js';
 import { check, rerun } from './check.js';
 import { redact } from './redact.js';
@@ -98,7 +98,7 @@ function chooseSession(cmd, o, project, env, problems, auto = null) {
   const use = (ref, s, idle = 0) => ({ ref, session: s, others: all.length - 1, own: own.includes(ref), skipped: cmd === 'rescue' && own.length > 0 && !own.includes(ref), idle });
   // Trying again after a limit leaves newer sessions in which nothing happened. The work is in an older one.
   let asked = null, idle = 0, talk = null;
-  const did = (s) => s.events.some((e) => e.type === 'edit' || e.type === 'command') || (s.tools ?? 0) > 2;
+  const did = (s) => s.events.some((e) => e.type === 'edit' || e.type === 'command') || s.planned || s.events.some((e) => e.type === 'todo') || ((s.tools ?? 0) > 2 && nextStep(s.events)?.stated);
   for (const ref of order.slice(0, 10)) {
     try {
       const s = readerFor(ref.app).read(ref);
@@ -127,7 +127,7 @@ function create(cmd, o, project, env, choice) {
   const old = readSound(file);
   // Notes can't be rebuilt from a log, so a later handoff of the same session keeps them.
   const noted = old?.format === FORMAT && Array.isArray(old.statements) ? old.statements.filter((s) => s.note).map((s) => s.note) : [];
-  const prior = before(folder, old, session), same = (old?.session?.id ?? null) === (session?.id ?? null);
+  const prior = before(folder, old, session, realOr(project.root)), same = (old?.session?.id ?? null) === (session?.id ?? null);
   // Notes of an earlier session stay when this one went on from its handoff.
   const spoke = session?.events.some((e) => e.type === 'say');
   const kept = same ? noted : prior ? (prior.notes ?? []).filter((n) => !(n.kind === 'next' && spoke)).map((n) => ({ ...n, prior: true })) : [];
@@ -138,7 +138,7 @@ function create(cmd, o, project, env, choice) {
   const h = build({ project, session, notes, problems, live: cmd === 'save' && Boolean(own), prior, now });
   if (same && old?.briefed) h.briefed = old.briefed;
   for (const s of h.statements) if (s.note) s.note = { ...s.note, text: s.quote };
-  if (prior) { h.prior = prior.session; h.priorRead = prior.read; h.priorFiles = [...prior.files]; }
+  if (prior) { h.prior = prior.session; h.priorRead = prior.read; h.priorSure = prior.sure; h.priorFiles = [...prior.files]; }
 
   try {
     fs.mkdirSync(folder, { recursive: true });
@@ -161,29 +161,35 @@ const isSound = (h) => h?.tool === 'lastleft' && h.format === FORMAT && h.projec
 /** A handoff file, or null when there is none or it is damaged. */
 function readSound(file) { try { const h = JSON.parse(fs.readFileSync(file, 'utf8')); return isSound(h) ? h : null; } catch { return null; } }
 
-const RESUME = /^(?:node(?:\.exe)?\s+)?["']?(?:\S*[\\/])?lastleft(?:\.js)?["']?\s+(?:resume|check)(?=\s|$)/, CARRY = /^\W*(?:please\s+)?(?:carry on|continue|go on|go ahead|resume|keep going|proceed|finish|weiter|mach weiter|contin\w+|sigue|riprendi)\b/i;
+const RESUME = /^(?:node(?:\.exe)?\s+)?(?:"(?:[^"]*[\\/])?lastleft(?:\.js)?"|'(?:[^']*[\\/])?lastleft(?:\.js)?'|(?:\S*[\\/])?lastleft(?:\.js)?)\s+(?:resume|check)(?=\s|$)/;
+const CARRY = /\b(?:carry(?:ing)? on|continue(?! button)|go on|pick(?:ing)? (?:it |this )?up|left off|keep going|proceed|next step|resume (?:the )?(?:work|task|session)|weiter|weitermachen|fortsetzen|contin[u\u00fa]a\w*|sigue|reprends|riprendi)\b/i;
 /** The handoff this session went on from, if it did: that session, its requests, notes and files. */
-function before(folder, now, session) {
+function before(folder, now, session, root) {
   if (!session) return null;
-  if (now?.session?.id === session.id) return now.prior ? { session: now.prior, read: now.priorRead, requests: now.statements.filter((s) => s.prior), notes: [], files: new Set(Array.isArray(now.priorFiles) ? now.priorFiles : []) } : null;
-  // When did it read a handoff? Only the one that was there at that moment counts.
-  const read = session.events.find((e) => (e.type === 'command' ? segments(e.command).some((g) => RESUME.test(bare(g.text))) : e.type === 'request' && (/^\W*(?:please\s+)?run\s+\W*(?:npx\s+(?:-\S+\s+)*)?\S*lastleft\S*\s+resume/i.test(e.text) || e.text.includes('# Briefing: carry on from where the last session stopped'))));
   let all = [];
   try { all = fs.readdirSync(path.join(folder, 'previous')).filter((f) => f.endsWith('.json')).map((f) => readSound(path.join(folder, 'previous', f))); } catch { /* none yet */ }
-  all = [now, ...all].filter((h) => h?.session && h.session.id !== session.id).sort((a, b) => b.created - a.created);
-  let old = read && all.find((h) => h.created <= (read.time ?? 0) + 1000);
+  all = [now, ...all].filter((h) => h?.session).sort((a, b) => b.created - a.created);
+  // Worked out before, for an earlier handoff of this same session: that stands.
+  const mine = all.find((h) => h.session.id === session.id && h.prior);
+  if (mine) return { session: mine.prior, read: mine.priorRead, sure: mine.priorSure !== false, requests: mine.statements.filter((s) => s.prior), notes: mine.statements.filter((s) => s.note?.prior).map((s) => s.note), files: new Set(Array.isArray(mine.priorFiles) ? mine.priorFiles : []) };
+  // It read a handoff if it ran `lastleft resume` or was given the briefing: the newest one that was there by the end of that command.
+  const reads = session.events.filter((e) => (e.type === 'command' ? segments(e.command).some((g) => RESUME.test(g.text.trim()) || RESUME.test(bare(g.text))) : e.type === 'request' && (/^\W*(?:please\s+)?run\s+\W*(?:npx\s+(?:-\S+\s+)*)?\S*lastleft\S*\s+resume/i.test(e.text) || e.text.includes('# Briefing: carry on from where the last session stopped'))));
+  const by = Math.max(0, ...reads.map((e) => (e.ended ?? e.time ?? 0) + 1000)), theirs = all.filter((h) => h.session.id !== session.id);
+  let old = by ? theirs.find((h) => h.created <= by) : null, sure = Boolean(old);
   if (!old) {
-    // Told by the hook, whether it wanted to or not: it counts only if the session took the work up.
-    old = all.find((h) => Array.isArray(h.briefed) && h.briefed.includes(session.id));
-    const first = session.events.find((e) => e.type === 'request')?.text ?? '', theirs = new Set(old?.statements.filter((s) => s.kind === 'file').map((s) => s.path));
-    if (old && !CARRY.test(first) && !session.events.some((e) => e.type === 'edit' && [...theirs].some((f) => f && slash(e.file).endsWith(`/${f}`)))) return null;
+    // Told by the hook, whether it wanted to or not. Losing the task costs more than a line too many: when unsure, keep it and say so.
+    old = theirs.find((h) => Array.isArray(h.briefed) && h.briefed.includes(session.id));
+    if (!old) return null;
+    const first = session.events.find((e) => e.type === 'request')?.text ?? '', files = new Set(old.statements.filter((s) => s.kind === 'file').map((s) => s.path));
+    sure = (first.length < 160 && CARRY.test(first)) || session.events.some((e) => e.type === 'edit' && files.has(slash(path.relative(root, realOr(e.file)))));
   }
-  if (!old) return null;
-  const label = `From the session before (${old.session.label}, ${time(old.session.end)}): `;
-  const requests = old.statements.filter((s) => s.kind === 'request' && s.of !== session.id).map((s) => (s.prior ? s : { ...s, prior: true, text: label + s.text.slice(0, 1).toLowerCase() + s.text.slice(1) }));
-  return { session: old.session, read: Boolean(read), requests: requests.length > 4 ? [requests[0], ...requests.slice(-3)] : requests, notes: old.statements.filter((s) => s.note).map((s) => s.note),
-    files: new Set([...(Array.isArray(old.priorFiles) ? old.priorFiles : []), ...old.statements.filter((s) => s.kind === 'file' && s.path && /: edited /.test(s.text)).map((s) => s.path)]) };
+  const label = `From the session before${sure ? '' : ', perhaps unrelated'} (${old.session.label}, ${time(old.session.end)}): `;
+  // Something unsure is passed on once, not from session to session.
+  const requests = old.statements.filter((s) => s.kind === 'request' && s.of !== session.id && (sure || !s.prior)).map((s) => (s.prior ? s : { ...s, prior: true, text: label + s.text.slice(0, 1).toLowerCase() + s.text.slice(1) }));
+  return { session: old.session, read: by > 0 && sure, sure, requests: requests.length > 4 ? [requests[0], ...requests.slice(-3)] : requests, notes: sure ? old.statements.filter((s) => s.note).map((s) => s.note) : [],
+    files: new Set(sure ? [...(Array.isArray(old.priorFiles) ? old.priorFiles : []), ...old.statements.filter((s) => s.kind === 'file' && s.path && /: edited /.test(s.text)).map((s) => s.path)] : []) };
 }
+
 function make(cmd, o, project, { env, out }) {
   const { h, file, folder, others, skipped, idle, left, talk } = create(cmd, o, project, env);
   if (o.json) { out(JSON.stringify({ file, ...h }, null, 2)); return 0; }

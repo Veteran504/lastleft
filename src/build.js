@@ -4,7 +4,7 @@ import path from 'node:path';
 import { inside, list, norm, plain, plural, realOr, sha, slash, time } from './util.js';
 import { redact } from './redact.js';
 import { gitState, hashFiles, modified, snapshot, statusWord } from './git.js';
-import { analyse, covers, essence, isProbe, provesSuccess, testOutcome, workFolder } from './commands.js';
+import { analyse, covers, essence, isProbe, provesSuccess, segments, testOutcome, workFolder } from './commands.js';
 import { readerFor } from './readers/index.js';
 
 export const FORMAT = 1;
@@ -50,7 +50,7 @@ export function build({ project, session, notes = [], problems = [], live = fals
     const stop = pick('stop').at(-1), after = stop ? events.slice(events.indexOf(stop) + 1).some((e) => e.type === 'say' || e.type === 'command') : true;
     const text = `The session's last activity was ${time(session.end)}${stop && !after ? `, and it ended with this message: "${stop.text.split('\n')[0].slice(0, 200)}"` : ''}`;
     add('session', live ? `This was written from inside the session, ${time(now)}` : text, { app: session.app, text: `${session.label} session ${session.id}` }, { type: 'session', app: session.app, mark: session.mark, live });
-    if (prior) add('session', `This session ${prior.read ? 'went on from the handoff' : 'was given the briefing'} of ${prior.session.label} session ${prior.session.id}, last active ${time(prior.session.end)}`, { text: 'the handoff before this one' }, { type: 'opinion', why: 'what the earlier session did is known only from its own handoff' });
+    if (prior) add('session', `This session ${prior.read ? 'went on from the handoff' : prior.sure === false ? 'was given the briefing, and perhaps worked on something else,' : 'was given the briefing'} of ${prior.session.label} session ${prior.session.id}, last active ${time(prior.session.end)}`, { text: 'the handoff before this one' }, { type: 'opinion', why: 'what the earlier session did is known only from its own handoff' });
     if (!requests.length) problems.push('no request from you was found in the session');
   }
 
@@ -159,11 +159,11 @@ export function build({ project, session, notes = [], problems = [], live = fals
     if (analyse(c.command).isTest) {
       const { outcome } = testOutcome(c);
       if (outcome === 'failed') { open.delete(key); open.set(key, c); } else if (outcome === 'passed') for (const [k, f] of open) if (analyse(f.command).isTest && folder(f) === folder(c) && covers(c.command, f.command)) open.delete(k);
-    } else if (c.state === 'done' && c.exit > 0) { if (!isProbe(c.command)) { open.delete(key); open.set(key, c); } } else if (c.state === 'done' && c.exit === 0 && provesSuccess(c.command)) open.delete(key);
+    } else if (c.state === 'done' && c.exit > 0) { if (!isProbe(c.command)) { open.delete(key); open.set(key, c); } } else if (c.state === 'done' && c.exit === 0 && provesSuccess(c.command)) { open.delete(key); for (const g of segments(c.command)) open.delete(`${c.cwd} ${essence(g.text)}`); }
   }
   const failed = [...open.values()].filter((c) => !shownTests.has(c));
   if (failed.length > MAX.errors) problems.push(`${plural(failed.length - MAX.errors, 'earlier failed command')} ${failed.length - MAX.errors === 1 ? 'is' : 'are'} not listed`);
-  for (const c of failed.slice(-MAX.errors)) result('error', `A command${where(c)} failed ${time(c.ended ?? c.time)} ${analyse(c.command).isTest ? `(${testOutcome(c).why})` : `with exit code ${c.exit}`} and the same command did not succeed later`, c, 'failed', lastLines(c.output));
+  for (const c of failed.slice(-MAX.errors)) result('error', `A command${where(c)} failed ${time(c.ended ?? c.time)} ${analyse(c.command).isTest ? `(${testOutcome(c).why})` : `with exit code ${c.exit}`} and was not clearly seen to succeed later`, c, 'failed', lastLines(c.output));
   for (const c of all.filter((x) => x.state === 'open').slice(-2)) add('error', 'A command was started and no result was recorded; the session stopped first', from(c), { type: 'opinion', log: true, why: 'whether it finished is unknown' }, { command: c.command });
   const shown = new Set([...shownTests, ...failed]);
   for (const c of all.filter((x) => !shown.has(x) && x.state !== 'open').slice(-MAX.commands)) {

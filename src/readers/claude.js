@@ -152,7 +152,7 @@ export function read(ref) {
     if (d.type === 'assistant') {
       if (d.isApiErrorMessage) { s.last = 'stop'; add({ type: 'stop', text: plain(textOf(d.message.content)), limit: d.error === 'rate_limit' }, d, buf, offset); return; }
       for (const b of content) {
-        if (b?.type === 'text' && b.text?.trim()) s.last = 'say'; else if (b?.type === 'tool_use') { s.last = 'tool'; s.tools = (s.tools ?? 0) + 1; }
+        if (b?.type === 'text' && b.text?.trim()) s.last = 'say'; else if (b?.type === 'tool_use') { s.last = 'tool'; s.tools = (s.tools ?? 0) + 1; if (b.name === 'ExitPlanMode') s.planned = true; }
         if (b?.type === 'text' && b.text?.trim()) add({ type: 'say', text: plain(b.text) }, d, buf, offset);
         if (b?.type !== 'tool_use') continue;
         const i = b.input && typeof b.input === 'object' ? b.input : {};

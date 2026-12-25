@@ -103,7 +103,8 @@ test('hook: unrelated sessions after a briefing do not drag the old task along',
   const w = world(); old(w); claude(w, { start: Date.now() - 9 * H }).ask(TASK).create('src/import.js', 'export const a = 1;\n').limit().save(); let last = '';
   const start = async (id) => { let out = ''; await main(['hook'], { env: w.env, out: (s) => { out += s; }, err: () => {}, input: () => JSON.stringify({ session_id: id, cwd: w.root, hook_event_name: 'SessionStart', source: 'startup' }) }); last = out ? JSON.parse(out).hookSpecificOutput.additionalContext : null; return last; };
   await start('00000000-0000-0000-0000-000000000001'); claude(w, { id: '00000000-0000-0000-0000-000000000001', start: Date.now() - 5 * H }).ask('Rename the footer component').bash('npm test').limit().save();
-  await start('00000000-0000-0000-0000-000000000002'); assert.ok(!last.includes('invoice importer'), 'the old task came back'); assert.match(last, /Rename the footer/);
+  await start('00000000-0000-0000-0000-000000000002'); assert.match(last, /perhaps unrelated \(Claude Code[^)]*\): [^\n]*\n[^\n]*invoice importer/); assert.match(last, /Rename the footer/);
+  claude(w, { id: '00000000-0000-0000-0000-000000000002', start: Date.now() - 3 * H }).ask('Fix the typo in the header').bash('npm test').limit().save(); await start('00000000-0000-0000-0000-000000000009'); assert.ok(!last.includes('invoice importer'), 'something unsure is passed on once only'); assert.match(last, /perhaps unrelated[^\n]*\n[^\n]*Rename the footer/);
   // a cancelled task, answered and ended: silence
   const v = world(); old(v); claude(v, { start: Date.now() - 9 * H }).ask(TASK).bash('npm test').limit().save(); claude(v, { id: '00000000-0000-0000-0000-000000000003', start: Date.now() - H }).ask('Forget that task. What does sum do?').say('It adds.').save(); let out = ''; await main(['hook'], { env: v.env, out: (s) => { out += s; }, err: () => {}, input: () => JSON.stringify({ session_id: 'x', cwd: v.root, hook_event_name: 'SessionStart', source: 'startup' }) }); assert.equal(out, '');
 });
@@ -120,4 +121,39 @@ test('a planning session counts as work; one that is passed over is mentioned in
   const w = world(); old(w); claude(w, { start: Date.now() - 5 * H }).ask(TASK).bash('npm test').say('Done.').save(); const s = claude(w, { id: '00000000-0000-0000-0000-00000000000d', start: Date.now() - H }).ask('Plan the import'); for (let i = 0; i < 4; i++) s.result(s.use('Read', {}), 'text'); s.say('Next, I will write src/import.js.').save();
   await w.run('rescue'); assert.equal(quotes(w)[0], 'Plan the import');
   const v = world(); old(v); claude(v, { start: Date.now() - 5 * H }).ask(TASK).bash('npm test').say('Done.').save(); (await opencode(v, { start: Date.now() - H })).ask('What does sum do?').say('It adds.').close(); await v.run('rescue'); assert.match(v.markdown(), /a newer session \(OpenCode ses_made0up1\) was passed over/);
+});
+
+// --- the second look ---
+test('every usual way of saying "go on" keeps the task; a doubtful one keeps it with a mark', async () => {
+  for (const [say, sure] of [['pick up where you left off', 1], ['ok, continue', 1], ['Yes, go on with it', 1], ["Let's continue", 1], ['Can you carry on with that?', 1], ['Mach bitte weiter', 1], ['Do the next step', 1], ['Finish the footer redesign', 0], ['Continue button on checkout is misaligned', 0]]) {
+    const w = world(); old(w); claude(w, { start: Date.now() - 9 * H }).ask(TASK).create('src/import.js', 'export const a = 1;\n').limit().save(); const id = '00000000-0000-0000-0000-0000000000aa';
+    await main(['hook'], { env: w.env, out: () => {}, err: () => {}, input: () => JSON.stringify({ session_id: id, cwd: w.root, hook_event_name: 'SessionStart', source: 'startup' }) });
+    claude(w, { id, start: Date.now() - H }).ask(say).create('test/import.test.js', 'x\n').limit().save(); await w.run('rescue'); assert.equal(quotes(w)[0], TASK, say); assert.equal(/perhaps unrelated/.test(w.markdown()), !sure, say);
+  }
+});
+test('the handoff that was read: made in the same command, refreshed before reading again, or named with a path with spaces', async () => {
+  for (const cmds of [['npx github:Veteran504/lastleft rescue && npx github:Veteran504/lastleft resume'], ['node "C:/Users/First Last/tools/lastleft/bin/lastleft.js" resume'], ['lastleft resume', 'lastleft rescue; lastleft resume']]) {
+    const w = world(); old(w); claude(w, { start: Date.now() - 9 * H }).ask('OLD: translate the docs').bash('npm test').limit().save(); await w.run('rescue'); w.made(Date.now() - 8 * H);
+    if (cmds.length > 1) { claude(w, { id: '00000000-0000-0000-0000-0000000000a1', start: Date.now() - 5 * H }).ask(TASK).bash('npm test').limit().save(); await w.run('rescue'); }
+    const s = claude(w, { id: '00000000-0000-0000-0000-0000000000a2', start: Date.now() - H }).ask('Run it and carry on'); for (const c of cmds) s.bash(c); w.made(cmds[0].includes('First Last') ? Date.now() - 8 * H : s.now - 500); s.bash('npm test').save(); await w.run('rescue');
+    assert.equal(quotes(w)[0], cmds.length > 1 ? TASK : 'OLD: translate the docs', cmds.join(' | ')); assert.equal(quotes(w).length, 2);
+  }
+});
+test('runs that failed without a failed test', () => {
+  for (const o of ['0 examples, 0 failures, 1 error occurred outside of examples', 'ℹ pass 3\nℹ fail 0\nℹ cancelled 1', 'Summary [ 0.1s] 10 tests run: 9 passed, 1 exec failed, 0 skipped', '  Tests:    1 failed, 4 passed (9 assertions)', '[ERROR] Tests run: 5, Failures: 1, Errors: 0, Skipped: 0']) assert.equal(said(o), 'failed', o);
+  for (const o of ['5 examples, 0 failures, 2 pending', '[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0', 'ℹ fail 0\nℹ cancelled 0']) assert.equal(said(o), 'passed', o);
+  for (const [b, a] of [['go test ./...', 'go test -race ./...'], ['cargo test', 'cargo test --all-features'], ['pytest', 'pytest --runslow'], ['pytest', 'pytest -m slow'], ['npm test', 'npm test -- --coverage'], ['npx jest', 'npx jest --config jest.e2e.config.js'], ['npm test', 'npm test -w api']]) assert.ok(!covers(b, a), `${b} covers ${a}`);
+  for (const [b, a] of [['pytest -q', 'pytest tests/test_a.py'], ['cargo test', 'cargo test my_case'], ['npx vitest run --reporter=dot', 'npx vitest run -t name']]) assert.ok(covers(b, a), `${b} does not cover ${a}`);
+  assert.ok(!isProbe('find . -name x -delete'));
+});
+test('more places where secrets live', () => {
+  for (const t of ['- name: DB_PASSWORD\n  value: Sup3rS3cret99', "ALTER ROLE app PASSWORD 'Sup3rS3cret99'", "CREATE USER a IDENTIFIED BY 'Sup3rS3cret99'", 'Passwort: Sup3rS3cret99', 'DB_PASSWORT=Sup3rS3cret99', 'Authorization: Token Sup3rS3cret99944b0911', 'APP_KEY=base64:Sup3rS3cret99=', 'RAILS_MASTER_KEY=Sup3rS3cret99', 'DefaultEndpointsProtocol=https;AccountKey=Sup3rS3cret99==', 'DB_PASSWORD=$up3rS3cret99', 'password: Summer(2024)']) assert.ok(!/S3cret99|Summer/.test(redact(t)), redact(t));
+  for (const t of ['DB_PASSWORD=$DB_PASSWORD', 'password: ${DB_PASSWORD}', 'TOKEN=$(cat token.txt)', 'password: Field(default=None)', 'name: web\nvalue: 3', 'The token expired yesterday']) assert.equal(redact(t), t);
+});
+test('a plain question that reads files is still only a question; a plan is work', async () => {
+  const make = async (last, tool = 'Read') => { const w = world(); old(w); claude(w, { start: Date.now() - 5 * H }).ask(TASK).bash('npm test').limit().save(); const s = claude(w, { id: '00000000-0000-0000-0000-0000000000b1', start: Date.now() - H }).ask('What does sum do?'); for (let i = 0; i < 4; i++) s.result(s.use(i ? tool : 'Read', {}), 'text'); s.say(last).save(); await w.run('rescue'); return quotes(w)[0]; };
+  assert.equal(await make('It adds two numbers.'), TASK); assert.equal(await make('Next, I will write src/import.js.'), 'What does sum do?'); assert.equal(await make('Here is the plan.', 'ExitPlanMode'), 'What does sum do?');
+});
+test('a chained line that ended well clears every part of it', async () => {
+  const w = world(); claude(w).ask('go').bash('npm run lint', { exit: 1, output: 'x' }).bash('npm run lint && npm run build').save(); await w.run('rescue'); assert.equal(w.handoff().statements.filter((x) => x.kind === 'error').length, 0);
 });

@@ -79,17 +79,17 @@ export function analyse(cmd) {
 }
 
 const BAD = [
-  /^(?:#|ℹ)\s*fail\s+[1-9]/, // node:test
+  /^(?:#|ℹ)\s*(?:fail|cancelled)\s+[1-9]/, // node:test
   /^(?:Test Files|Test Suites:?|Tests:?|Errors:?|Snapshots:?)\s+(?:.*[\s|,])?[1-9][\d,]* (?:failed|errors?)\b/i, // vitest, jest
   /^=+ .*\b[1-9]\d* (?:failed|errors?)\b.* in [\d.]+/, /^(?:\d+ \w+, )*[1-9]\d* (?:failed|errors?)\b.* in [\d.]+s/, // pytest
   /^[1-9]\d* failing\b(?: \([\d.]+m?s\))?$/, /^[1-9]\d* failed$/, /^[1-9]\d* errors? (?:was|were) not a part of any test/, // mocha, playwright
-  /^FAILED \((?:failures|errors)/, /^(?:FAILURES!|ERRORS!)$/, /^Tests: \d+, Assertions: \d+.*(?:Failures|Errors): [1-9]/, /^\d+ examples?, [1-9]\d* failures?/, // unittest, phpunit, rspec
-  /^test result: FAILED/, /\b\d+ tests? run: .*\b[1-9]\d* (?:failed|timed out)\b/, /^FAILED \| \d+ passed/, /^FAIL(?:\s+\S+\s+(?:[\d.]+s|\[)|$)/, // cargo, nextest, deno, go
+  /^FAILED \((?:failures|errors)/, /^(?:FAILURES!|ERRORS!)$/, /^Tests: \d+, Assertions: \d+.*(?:Failures|Errors): [1-9]/, /^\d+ examples?, (?:.*\b)?[1-9]\d* (?:failures?|errors? occurred)/, /\bTests run: \d+, .*(?:Failures|Errors): [1-9]/, // unittest, phpunit, rspec
+  /^test result: FAILED/, /\b\d+ tests? run: .*\b[1-9]\d* (?:failed|exec failed|timed out)\b/, /^FAILED \| \d+ passed/, /^FAIL(?:\s+\S+\s+(?:[\d.]+s|\[)|$)/, // cargo, nextest, deno, go
   /^Failed!/, /^Test summary: .*\bfailed: [1-9]/i, /^\d+ tests? completed, [1-9]\d* failed/, /^[1-9]\d* fail$/, // dotnet, gradle, bun
 ];
 const GOOD = [
   /^(?:#|ℹ)\s*fail\s+0$/, /^Tests:?\s+(?:.*[\s|,])?\d[\d,]* passed\b/i, /^=+ .*\b\d+ passed\b.* in [\d.]+/, /^\d+ passed\b.* in [\d.]+s/, /^\d+ passing\b(?: \([\d.]+m?s\))?$/, /^\d+ passed(?: \([\d.]+m?s?\))?$/,
-  /^OK(?: \(.*\))?$/, /^\d+ examples?, 0 failures/, /^test result: ok/, /\b\d+ tests? run: \d+ passed\b/, /^ok \| \d+ passed/, /^ok\s+\S+\s+(?:[\d.]+s|\(cached\))/, /^Passed!/, /^Test summary: .*\bfailed: 0\b/i, /^0 fail$/,
+  /^OK(?: \(.*\))?$/, /^\d+ examples?, 0 failures(?:, \d+ pending)?$/, /\bTests run: \d+, Failures: 0, Errors: 0/, /^test result: ok/, /\b\d+ tests? run: \d+ passed\b/, /^ok \| \d+ passed/, /^ok\s+\S+\s+(?:[\d.]+s|\(cached\))/, /^Passed!/, /^Test summary: .*\bfailed: 0\b/i, /^0 fail$/,
 ];
 /** Finds the test runner's own summary in its output: {line, failed: true|false} or null. Any line that reports a failure wins. */
 export function testSummary(output) {
@@ -117,11 +117,15 @@ export function provesSuccess(cmd) {
   return segs.slice(first, -1).every((s) => s.sep === '&&' || (s.sep === '|' && pipefail)) && segs.at(-1)?.sep !== '&';
 }
 const RUNNER = /^(?:npm|pnpm|yarn|bun|npx|run|exec|test(?!s$)[:\w.-]*|t|pytest|jest|vitest|mocha|ava|cargo|nextest|go|dotnet|python[\d.]*|py|node|unittest|tox|nox|mvnw?|gradlew?|\.\/(?:mvnw|gradlew)|phpunit|rspec|make|check|deno|turbo|nx|playwright|rails|\.\/\.\.\.)$/;
+const OUTPUT = /^(?:-q+|-v+|-s|--quiet|--silent|--verbose|--reporters?(?:=.*)?|--no-color|--colou?r(?:=.*)?|--tb(?:=.*)?|--nocapture)$/;
+const NARROW = /^(?:-k|-t|-g|-x|-run(?:=.*)?|--(?:filter|tests?|grep|bail|headed|lf|ff|last-failed|failed-first|maxfail|testNamePattern|testPathPatterns?|test-name-pattern|only|name|related|changed|watch|run)(?:=.*)?)$/;
 /** Does test run `b` cover all that `a` ran? `pytest` covers `pytest tests/x.py -x`; a narrower or differently flagged run doesn't. */
 export function covers(b, a) {
   const words = (c) => (analyse(c).test ?? '').replace(/\s+\d?>&?\s*\S+/g, '').split(/\s+/).filter((w) => w && w !== '--'), A = words(a), B = words(b);
-  const flags = (w) => w.filter((x) => x.startsWith('-')), args = (w) => w.filter((x) => !x.startsWith('-'));
+  const flags = (w) => w.filter((x) => x.startsWith('-') && !OUTPUT.test(x)), args = (w) => w.filter((x) => !x.startsWith('-'));
   if (!B.length || !flags(B).every((f) => A.includes(f)) || !args(B).every((w) => A.includes(w))) return false;
+  // What `a` had on top may only have narrowed it: `-k name` yes, `-race` or `--all-features` no.
+  if (!flags(A).every((f) => B.includes(f) || NARROW.test(f))) return false;
   return args(A).join(' ') === args(B).join(' ') || args(B).every((w) => RUNNER.test(w));
 }
 const LOOKS = /^(?:grep|egrep|rg|diff|cmp|which|where|type|hash|test|\[|ls|dir|find|fc|findstr|cat|head|tail|sed -n|stat|file|Test-Path|Get-Item|Get-ChildItem|Get-Command|pgrep|lsof|ping|git (?:show|log|diff|status|rev-parse|ls-files|check-ignore|cat-file|grep|merge-base|config --get|remote(?: -v| show| get-url)))(?=\s|$)/;
@@ -129,6 +133,7 @@ const LOOKS = /^(?:grep|egrep|rg|diff|cmp|which|where|type|hash|test|\[|ls|dir|f
 export const isProbe = (cmd) => {
   const parts = core(segments(cmd));
   return parts.length > 0 && parts.every(({ text }) => {
+    if (/^find\b.*\s-(?:delete|exec|execdir|ok)\b/.test(text)) return false;
     const t = strip(text);
     return /^command -v\s/.test(text) || LOOKS.test(t) || /^git remote$/.test(t) || /^node\s+(?:-p|--print)\s/.test(t)
       || /^(?:python[\d.]*|py|node|ruby|perl)(?:\s+-(?!c|e)\w+)*\s+-[ce]\s+["'](?:import|from|print|require|console\.log)\b[^;\n]*["']$/.test(t);
