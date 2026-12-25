@@ -152,8 +152,31 @@ test('more places where secrets live', () => {
 });
 test('a plain question that reads files is still only a question; a plan is work', async () => {
   const make = async (last, tool = 'Read') => { const w = world(); old(w); claude(w, { start: Date.now() - 5 * H }).ask(TASK).bash('npm test').limit().save(); const s = claude(w, { id: '00000000-0000-0000-0000-0000000000b1', start: Date.now() - H }).ask('What does sum do?'); for (let i = 0; i < 4; i++) s.result(s.use(i ? tool : 'Read', {}), 'text'); s.say(last).save(); await w.run('rescue'); return quotes(w)[0]; };
-  assert.equal(await make('It adds two numbers.'), TASK); assert.equal(await make('Next, I will write src/import.js.'), 'What does sum do?'); assert.equal(await make('Here is the plan.', 'ExitPlanMode'), 'What does sum do?');
+  assert.equal(await make('It adds two numbers.'), TASK); assert.equal(await make('Next, I will write src/import.js.'), TASK, 'work that was cut off comes before a plan'); assert.equal(await make('Here is the plan.', 'ExitPlanMode'), 'What does sum do?');
 });
 test('a chained line that ended well clears every part of it', async () => {
   const w = world(); claude(w).ask('go').bash('npm run lint', { exit: 1, output: 'x' }).bash('npm run lint && npm run build').save(); await w.run('rescue'); assert.equal(w.handoff().statements.filter((x) => x.kind === 'error').length, 0);
+});
+
+// --- the release check ---
+test('a failed "check && test" line is never lost', async () => {
+  const listed = async (...runs) => { const w = world(), s = claude(w).ask('go'); for (const [c, exit, output = 'x'] of runs) s.bash(c, { exit, output }); s.save(); await w.run('rescue'); return w.handoff().statements.filter((x) => x.kind === 'error').map((x) => x.command); };
+  for (const line of ['npx tsc --noEmit && npm test', 'npm run lint && npm test', 'npm ci && npm test', 'npm test && npm run build']) {
+    assert.deepEqual(await listed(['npm test', 0, '# fail 0'], [line, 2, 'error TS2322'], ['npm test', 0, '# fail 0']), [line], line);
+    assert.deepEqual(await listed(['npm test', 0, '# fail 0'], [line, 2, 'error TS2322'], [line, 0, '# fail 0']), [], line);
+  }
+  assert.deepEqual(await listed(['npm run lint', 1], ['npm run lint && npm test', 0, '# fail 0']), []); assert.deepEqual(await listed(['npx tsc --noEmit && npm test', 2], ['npx tsc --noEmit', 0], ['npm test', 0, '# fail 0']), []);
+});
+test('a good summary with trouble after it is not a pass', () => {
+  for (const o of ['[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0\n[INFO] BUILD FAILURE', 'Tests:       5 passed, 5 total\nnpm error Lifecycle script `test` failed with error', 'packages/a test: Tests  4 passed (4)\n ELIFECYCLE  Test failed.']) assert.equal(said(o), 'unknown', o);
+  assert.equal(said('ok  \tacme/a\t0.2s\n--- FAIL: TestB (0.00s)'), 'failed');
+});
+test('labels in quotes are not a wish to go on; reading HANDOFF.md is', async () => {
+  const start = (w, id) => main(['hook'], { env: w.env, out: () => {}, err: () => {}, input: () => JSON.stringify({ session_id: id, cwd: w.root, hook_event_name: 'SessionStart', source: 'startup' }) }), id = '00000000-0000-0000-0000-0000000000c1';
+  for (const say of ['The "Proceed to checkout" button does nothing, fix it', 'Add a "Continue with Google" login button to the start page']) { const w = world(); old(w); claude(w, { start: Date.now() - 9 * H }).ask(TASK).bash('npm test').limit().save(); await start(w, id); claude(w, { id, start: Date.now() - H }).ask(say).bash('npm test').limit().save(); await w.run('rescue'); assert.match(w.markdown(), /perhaps unrelated/, say); }
+  for (const how of ['ask', 'read', 'cat']) { const w = world(); old(w); claude(w, { start: Date.now() - 9 * H }).ask(TASK).bash('npm test').limit().save(); await w.run('rescue'); w.made(Date.now() - 8 * H); const s = claude(w, { id, start: Date.now() - H }).ask(how === 'ask' ? 'Read .lastleft/HANDOFF.md and do it' : 'Look at the handoff'); if (how === 'read') s.result(s.use('Read', { file_path: path.join(w.root, '.lastleft', 'HANDOFF.md') }), 'x'); s.bash(how === 'cat' ? 'cat .lastleft/HANDOFF.md' : 'npm test').limit().save(); await w.run('rescue'); assert.equal(quotes(w)[0], TASK, how); }
+});
+test('hiding stays fast on very long lines', () => {
+  for (const t of ['token: abc.def(gh ij)\n'.repeat(45000), 'ab12'.repeat(60000), 'some_snake_case_name_'.repeat(12000), '"password":"'.repeat(20000)]) { const at = Date.now(); redact(t); assert.ok(Date.now() - at < 3000, `${Date.now() - at} ms for ${t.slice(0, 20)}`); }
+  for (const t of ['https://hooks.slack.com/services/' + 'T0/B0/abcDEF123456', 'SG.' + 'a1'.repeat(11) + '.' + 'b2'.repeat(20), 'whsec_' + 'A1b2'.repeat(8), '**Password:** Sup3rS3cret99']) assert.match(redact(t), /\[hidden\]/, t);
 });

@@ -84,13 +84,15 @@ const BAD = [
   /^=+ .*\b[1-9]\d* (?:failed|errors?)\b.* in [\d.]+/, /^(?:\d+ \w+, )*[1-9]\d* (?:failed|errors?)\b.* in [\d.]+s/, // pytest
   /^[1-9]\d* failing\b(?: \([\d.]+m?s\))?$/, /^[1-9]\d* failed$/, /^[1-9]\d* errors? (?:was|were) not a part of any test/, // mocha, playwright
   /^FAILED \((?:failures|errors)/, /^(?:FAILURES!|ERRORS!)$/, /^Tests: \d+, Assertions: \d+.*(?:Failures|Errors): [1-9]/, /^\d+ examples?, (?:.*\b)?[1-9]\d* (?:failures?|errors? occurred)/, /\bTests run: \d+, .*(?:Failures|Errors): [1-9]/, // unittest, phpunit, rspec
-  /^test result: FAILED/, /\b\d+ tests? run: .*\b[1-9]\d* (?:failed|exec failed|timed out)\b/, /^FAILED \| \d+ passed/, /^FAIL(?:\s+\S+\s+(?:[\d.]+s|\[)|$)/, // cargo, nextest, deno, go
+  /^test result: FAILED/, /^--- FAIL:/, /\b\d+ tests? run: .*\b[1-9]\d* (?:failed|exec failed|timed out)\b/, /^FAILED \| \d+ passed/, /^FAIL(?:\s+\S+\s+(?:[\d.]+s|\[)|$)/, // cargo, nextest, deno, go
   /^Failed!/, /^Test summary: .*\bfailed: [1-9]/i, /^\d+ tests? completed, [1-9]\d* failed/, /^[1-9]\d* fail$/, // dotnet, gradle, bun
 ];
 const GOOD = [
   /^(?:#|ℹ)\s*fail\s+0$/, /^Tests:?\s+(?:.*[\s|,])?\d[\d,]* passed\b/i, /^=+ .*\b\d+ passed\b.* in [\d.]+/, /^\d+ passed\b.* in [\d.]+s/, /^\d+ passing\b(?: \([\d.]+m?s\))?$/, /^\d+ passed(?: \([\d.]+m?s?\))?$/,
   /^OK(?: \(.*\))?$/, /^\d+ examples?, 0 failures(?:, \d+ pending)?$/, /\bTests run: \d+, Failures: 0, Errors: 0/, /^test result: ok/, /\b\d+ tests? run: \d+ passed\b/, /^ok \| \d+ passed/, /^ok\s+\S+\s+(?:[\d.]+s|\(cached\))/, /^Passed!/, /^Test summary: .*\bfailed: 0\b/i, /^0 fail$/,
 ];
+/** Lines that say the whole run went wrong, whatever one package's summary says. */
+const TROUBLE = /\bBUILD FAIL(?:URE|ED)\b|^npm (?:error|ERR!)|\bELIFECYCLE\b|^error Command failed with exit code|^error: \d+ targets? failed|command finished with error|^ERROR\b.*\brun failed\b|^panic:/;
 /** Finds the test runner's own summary in its output: {line, failed: true|false} or null. Any line that reports a failure wins. */
 export function testSummary(output) {
   // turbo and pnpm put the package's name before every line
@@ -98,14 +100,14 @@ export function testSummary(output) {
   const bad = lines.find((l) => BAD.some((re) => re.test(l)));
   if (bad) return { line: bad, failed: true };
   const good = lines.findLast((l) => GOOD.some((re) => re.test(l)));
-  if (good) return { line: good, failed: false };
+  if (good) return { line: good, failed: false, trouble: lines.find((l) => TROUBLE.test(l)) };
   const tap = lines.find((l) => /^not ok \d+\b(?!.*#\s*(?:todo|skip))/i.test(l));
   return tap ? { line: tap, failed: true } : null;
 }
 
 const FILTER = /^(?:tail|head|grep|egrep|rg|tee|cat|sed|awk|wc|sort|uniq|less|more|cut|tr|findstr|Select-Object|Select-String|Out-String|Out-File)(?=\s|$)/i;
 /** The segments that do the work: no leading `cd`, no output filters, no echo. */
-const core = (segs) => segs.map((s, i) => ({ ...s, i })).filter((s) => !/^(?:cd|pushd|Set-Location|set|export|echo|printf)(?=\s|$)/.test(s.text) && !(s.i && segs[s.i - 1].sep === '|' && FILTER.test(s.text)));
+export const core = (segs) => segs.map((s, i) => ({ ...s, i })).filter((s) => !/^(?:cd|pushd|Set-Location|set|export|echo|printf)(?=\s|$)/.test(s.text) && !(s.i && segs[s.i - 1].sep === '|' && FILTER.test(s.text)));
 /** The command without what doesn't change its meaning. */
 export function essence(cmd) {
   const segs = segments(cmd), out = core(segs);
@@ -165,6 +167,7 @@ export function testOutcome(c) {
   if (s?.failed && c.exit === 0 && a.zeroMeansPass) return { outcome: 'unknown', why: `the exit code was 0, but ${said}`, summary: s.line };
   if (s?.failed) return { outcome: 'failed', why: said, summary: s.line };
   if (c.exit === 0 && a.zeroMeansPass && !c.masked) return { outcome: 'passed', why: 'exit code 0', summary: s?.line };
+  if (s?.trouble) return { outcome: 'unknown', why: `${said}, but also "${s.trouble.slice(0, 120)}"`, summary: s.line };
   if (s) return { outcome: 'passed', why: said, summary: s.line };
   return { outcome: 'unknown', why: 'the exit code belongs to another part of the command line and the output has no test summary' };
 }

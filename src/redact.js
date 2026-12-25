@@ -9,7 +9,7 @@ function ordinary(name, value, rest) {
   const word = /([\w-]+)(?:\\?["'])?\s*[=:]\s*$/.exec(name)?.[1] ?? '';
   // NAME=value, SCREAMING_NAMES and Header-Names carry real values. So does anything in quotes.
   if (/[^\s=:]=$/.test(name) || /^\\?["']/.test(value) || word.includes('-') || (/[A-Z]/.test(word) && word === word.toUpperCase())) return false;
-  const v = value.replace(/[;,.)\]}|?]+$/, ''), line = (value + rest).split('\n')[0];
+  const v = value.replace(/[;,.)\]}|?]+$/, ''), line = `${value.slice(0, 300)}${rest.slice(0, 300)}`.split('\n')[0];
   return WORDS.has(v.toLowerCase()) || PLAIN_TYPE.test(v) || OWNERS.test(v) || /^(?:[{[(]\s*$|\{\s*\}|\[\s*\]|=>)/.test(line)
     // a whole call, getToken(user), with nothing but punctuation after it
     || /^[a-z_$][A-Za-z_$]*(?:\.[A-Za-z_$]+)*\((?:[^()]|\([^()]*\))*\)(?:[;,)\]}\s]|$)/.test(line);
@@ -24,16 +24,20 @@ const RULES = [
   [/\bAIza[A-Za-z0-9_-]{30,}/g, HIDE],
   [/\bxox[a-z]-[A-Za-z0-9-]{10,}/g, HIDE],
   [/\bhf_[A-Za-z0-9]{20,}/g, HIDE],
+  [/\bhttps:\/\/hooks\.slack\.com\/services\/[\w/]+/g, HIDE],
+  [/\bSG\.[\w-]{16,}\.[\w-]{16,}/g, HIDE],
+  [/\bwhsec_[A-Za-z0-9+/=]{16,}/g, HIDE],
+  [/(\*\*(?:password|passwort|token|secret|api key)\s*:?\s*\*\*\s*:?\s*)[^\s*]{4,}/gi, `$1${HIDE}`],
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?/g, HIDE],
   [/\b(Token)\s+(?=[\w-]*\d)[A-Za-z0-9_-]{16,}/g, `$1 ${HIDE}`],
   [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{12,}/gi, `$1 ${HIDE}`],
-  [/([a-z][a-z0-9+.-]*:\/\/[^\s/:@]*:)[^\s/@]+@/gi, `$1${HIDE}@`],
+  [/((?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,30}:\/\/[^\s/:@]{0,200}:)[^\s/@]{1,500}@/gi, `$1${HIDE}@`],
   // --password hunter2, -p is too ambiguous to touch
   [/(--?(?:password|passwd|token|secret|api[-_]?key)(?:\s+|=))("[^"]*"|'[^']*'|[^\s"']+)/gi, `$1${HIDE}`],
   [/(\s(?:-u|--user)[ =]?["']?[^\s:"']+:)[^\s"']+/g, `$1${HIDE}`],
   // NAME_TOKEN=value, "apiKey": "value", \"password\":\"value\", password: value
-  [/((?:[A-Za-z0-9]+[_-])*(?:password|passwort|kennwort|passwd|passphrase|pwd|(?<=[_-])pass|secret(?:[_-]?key)?|token|api[_-]?key|(?:access|private|encryption|signing|app|master|account|shared)[_-]?key|client[_-]?secret|credentials?)(?:\\?["'])?\s*(?:=|:)\s*)(\\"[^\n]*?\\"|"[^"\n]{3,}"|'[^'\n]{3,}'|(?!\s)(?:(?!\[hidden\])[^\s"'\\]){4,})/gi,
-    (m, name, value, at, all) => (REFERENCE.test(value) || ordinary(name, value, all.slice(at + m.length)) || /^\\?["']?(?:process\.|os\.|env\b|true\b|false\b|null\b|undefined\b|none\b)/i.test(value) ? m : `${name}${HIDE}`)],
+  [/((?:password|passwort|kennwort|passwd|passphrase|pwd|(?<=[_-])pass|secret(?:[_-]?key)?|token|api[_-]?key|(?:access|private|encryption|signing|app|master|account|shared)[_-]?key|client[_-]?secret|credentials?)(?:\\?["'])?\s*(?:=|:)\s*)(\\"[^\n]*?\\"|"[^"\n]{3,}"|'[^'\n]{3,}'|(?!\s)(?:(?!\[hidden\])[^\s"'\\]){4,})/gi,
+    (m, name, value, at, all) => (REFERENCE.test(value) || ordinary(all.slice(Math.max(0, at - 60), at).match(/[\w-]*$/)[0] + name, value, all.slice(at + m.length, at + m.length + 300)) || /^\\?["']?(?:process\.|os\.|env\b|true\b|false\b|null\b|undefined\b|none\b)/i.test(value) ? m : `${name}${HIDE}`)],
   // SQL: PASSWORD 'x', IDENTIFIED BY 'x'. Kubernetes and compose: name: DB_PASSWORD, and value: x on the next line
   [/\b(PASSWORD|IDENTIFIED BY)(\s+)(?:'[^'\n]*'|"[^"\n]*")/gi, `$1$2${HIDE}`],
   [/(\bname:\s*["']?[\w.-]*(?:pass(?:word|wort|wd)?|secret|token|key|credentials?)[\w.-]*["']?\s*\n\s*value:[ \t]*)[^\s][^\n]*/gi, `$1${HIDE}`],

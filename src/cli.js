@@ -98,11 +98,17 @@ function chooseSession(cmd, o, project, env, problems, auto = null) {
   const use = (ref, s, idle = 0) => ({ ref, session: s, others: all.length - 1, own: own.includes(ref), skipped: cmd === 'rescue' && own.length > 0 && !own.includes(ref), idle });
   // Trying again after a limit leaves newer sessions in which nothing happened. The work is in an older one.
   let asked = null, idle = 0, talk = null;
-  const did = (s) => s.events.some((e) => e.type === 'edit' || e.type === 'command') || s.planned || s.events.some((e) => e.type === 'todo') || ((s.tools ?? 0) > 2 && nextStep(s.events)?.stated);
+  const did = (s) => s.events.some((e) => e.type === 'edit' || e.type === 'command') || s.planned || s.events.some((e) => e.type === 'todo') ;
+  // Files were read and a next step was announced: perhaps a plan, perhaps an answer. An older session that was cut off comes first.
+  const plan = (s) => (s.tools ?? 0) > 2 && nextStep(s.events)?.stated;
+  let maybe = null;
   for (const ref of order.slice(0, 10)) {
     try {
       const s = readerFor(ref.app).read(ref);
       if (cmd === 'save' && own.includes(ref)) return use(ref, s, idle);
+      if (!did(s) && !cutOff(s) && plan(s)) { maybe ??= use(ref, s, idle); continue; }
+      if (did(s) && maybe && !(cutOff(s) && maybe.ref.updated - ref.updated < 3 * 864e5)) return maybe;
+      if (did(s) && maybe) talk ??= maybe;
       if (did(s)) { if (talk && talk.ref.updated - ref.updated > 3 * 864e5) return talk; if (talk) problems.push(`a newer session (${readerFor(talk.ref.app).label} ${talk.ref.id}) was passed over, because it seems to have only answered a question`); return { ...use(ref, s, idle), talk: talk?.ref }; }
       // A question that was answered is not the work. Remember it, and look for the session that did something.
       if (s.events.some((e) => e.type === 'say')) { if (cutOff(s)) return use(ref, s, idle); talk ??= use(ref, s, idle); continue; }
@@ -111,7 +117,7 @@ function chooseSession(cmd, o, project, env, problems, auto = null) {
       if (auto && !own.includes(ref) && isRunning(ref, env)) return {};
     } catch (e) { problems.push(`${readerFor(ref.app).label} session ${ref.id} could not be read (${plain(e.message)})`); }
   }
-  if (talk) return talk;
+  if (maybe ?? talk) return maybe ?? talk;
   if (asked) return asked;
   problems.push(all.length ? 'the saved sessions for this folder have nothing in them that could be used' : 'no saved Claude Code or OpenCode session was found that was started in this folder. If it was started somewhere else, give its ID or file with --session');
   return {};
@@ -162,7 +168,13 @@ const isSound = (h) => h?.tool === 'lastleft' && h.format === FORMAT && h.projec
 function readSound(file) { try { const h = JSON.parse(fs.readFileSync(file, 'utf8')); return isSound(h) ? h : null; } catch { return null; } }
 
 const RESUME = /^(?:node(?:\.exe)?\s+)?(?:"(?:[^"]*[\\/])?lastleft(?:\.js)?"|'(?:[^']*[\\/])?lastleft(?:\.js)?'|(?:\S*[\\/])?lastleft(?:\.js)?)\s+(?:resume|check)(?=\s|$)/;
-const CARRY = /\b(?:carry(?:ing)? on|continue(?! button)|go on|pick(?:ing)? (?:it |this )?up|left off|keep going|proceed|next step|resume (?:the )?(?:work|task|session)|weiter|weitermachen|fortsetzen|contin[u\u00fa]a\w*|sigue|reprends|riprendi)\b/i;
+const GO_ON = String.raw`(?:carry(?:ing)? on|continue(?! button)|go on|go ahead|pick(?:ing)? (?:it |this )?up|keep going|proceed|do the next step|resume(?= (?:the )?(?:work|task|session)|\W*$)|weiter|mach\w* .{0,12}weiter|weitermachen|fortsetzen|contin[u\u00fa]a\w*|sigue|reprends|riprendi)\b`;
+/** Does this request ask to go on with the work? Only if it opens with that, or is hardly more than that; not when it quotes a label. */
+function carriesOn(text) {
+  const t = text.replace(/["\u201c\u201d\u00ab\u00bb`][^"\u201c\u201d\u00ab\u00bb`]*["\u201c\u201d\u00ab\u00bb`]/g, ' ').trim();
+  return new RegExp(`^\\W*(?:(?:yes|ok|okay|please|now|so|let'?s|can you|could you|just|and|then|bitte|ja)\\W+){0,3}${GO_ON}`, 'i').test(t) || (t.length <= 45 && new RegExp(`\\b${GO_ON}|\\bleft off\\b`, 'i').test(t));
+}
+const HANDOFF = /\.lastleft[\\/](?:HANDOFF\.md|handoff\.json)/i;
 /** The handoff this session went on from, if it did: that session, its requests, notes and files. */
 function before(folder, now, session, root) {
   if (!session) return null;
@@ -173,15 +185,15 @@ function before(folder, now, session, root) {
   const mine = all.find((h) => h.session.id === session.id && h.prior);
   if (mine) return { session: mine.prior, read: mine.priorRead, sure: mine.priorSure !== false, requests: mine.statements.filter((s) => s.prior), notes: mine.statements.filter((s) => s.note?.prior).map((s) => s.note), files: new Set(Array.isArray(mine.priorFiles) ? mine.priorFiles : []) };
   // It read a handoff if it ran `lastleft resume` or was given the briefing: the newest one that was there by the end of that command.
-  const reads = session.events.filter((e) => (e.type === 'command' ? segments(e.command).some((g) => RESUME.test(g.text.trim()) || RESUME.test(bare(g.text))) : e.type === 'request' && (/^\W*(?:please\s+)?run\s+\W*(?:npx\s+(?:-\S+\s+)*)?\S*lastleft\S*\s+resume/i.test(e.text) || e.text.includes('# Briefing: carry on from where the last session stopped'))));
-  const by = Math.max(0, ...reads.map((e) => (e.ended ?? e.time ?? 0) + 1000)), theirs = all.filter((h) => h.session.id !== session.id);
+  const reads = session.events.filter((e) => (e.type === 'command' ? segments(e.command).some((g) => RESUME.test(g.text.trim()) || RESUME.test(bare(g.text)) || (HANDOFF.test(g.text) && !/^(?:grep|rg|git|ls|rm|find)\b/.test(g.text))) : e.type === 'request' && (/^\W*(?:please\s+)?run\s+\W*(?:npx\s+(?:-\S+\s+)*)?\S*lastleft\S*\s+resume/i.test(e.text) || HANDOFF.test(e.text) || e.text.includes('# Briefing: carry on from where the last session stopped'))));
+  const by = Math.max(0, session.readHandoff ? session.readHandoff + 1000 : 0, ...reads.map((e) => (e.ended ?? e.time ?? 0) + 1000)), theirs = all.filter((h) => h.session.id !== session.id);
   let old = by ? theirs.find((h) => h.created <= by) : null, sure = Boolean(old);
   if (!old) {
     // Told by the hook, whether it wanted to or not. Losing the task costs more than a line too many: when unsure, keep it and say so.
     old = theirs.find((h) => Array.isArray(h.briefed) && h.briefed.includes(session.id));
     if (!old) return null;
     const first = session.events.find((e) => e.type === 'request')?.text ?? '', files = new Set(old.statements.filter((s) => s.kind === 'file').map((s) => s.path));
-    sure = (first.length < 160 && CARRY.test(first)) || session.events.some((e) => e.type === 'edit' && files.has(slash(path.relative(root, realOr(e.file)))));
+    sure = carriesOn(first) || session.events.some((e) => e.type === 'edit' && files.has(slash(path.relative(root, realOr(e.file)))));
   }
   const label = `From the session before${sure ? '' : ', perhaps unrelated'} (${old.session.label}, ${time(old.session.end)}): `;
   // Something unsure is passed on once, not from session to session.

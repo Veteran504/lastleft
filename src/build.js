@@ -4,7 +4,7 @@ import path from 'node:path';
 import { inside, list, norm, plain, plural, realOr, sha, slash, time } from './util.js';
 import { redact } from './redact.js';
 import { gitState, hashFiles, modified, snapshot, statusWord } from './git.js';
-import { analyse, covers, essence, isProbe, provesSuccess, segments, testOutcome, workFolder } from './commands.js';
+import { analyse, core, covers, essence, isProbe, provesSuccess, segments, testOutcome, workFolder } from './commands.js';
 import { readerFor } from './readers/index.js';
 
 export const FORMAT = 1;
@@ -148,20 +148,27 @@ export function build({ project, session, notes = [], problems = [], live = fals
     // A run that was cut off says nothing about the code; the last one with a result does.
     const test = runs.findLast((c) => testOutcome(c).outcome !== 'unknown') ?? runs.at(-1), r = testOutcome(test);
     shownTests.add(test);
-    result('test', r.outcome === 'unknown' ? `The last test run${where(test)} ${time(test.time)} has no known result: ${r.why}` : `The last known test run${where(test)} ${r.outcome} ${time(test.ended ?? test.time)} (${r.why})`, test, r.outcome, r.outcome === 'failed' ? lastLines(test.output, 14) : r.summary);
+    result('test', r.outcome === 'unknown' ? `The last test run${where(test)} ${time(test.time)} has no known result: ${r.why}` : `The last known test run${where(test)} ${r.outcome} ${time(test.ended ?? test.time)} (${r.why})`, test, r.outcome, r.outcome === 'failed' || (r.outcome === 'unknown' && test.exit > 0) ? lastLines(test.output, 14) : r.summary);
   }
   if (!tests.length && session) add('test', 'No test command was recognised in the session', { text: `${session.label} session ${session.id}` }, { type: 'none' });
 
   // A failure stands until the same command (with another `| tail`, or after `cd`) is seen to succeed.
-  const open = new Map();
+  // A line of several commands stands until each of them, or the whole line, is.
+  const open = new Map(), id = (dir, text) => `${dir} ${analyse(text).test ?? essence(text)}`;
+  const parts = (c) => core(segments(c.command)).map((g) => id(c.cwd, g.text));
+  const fail = (key, c, need) => { open.delete(key); open.set(key, { c, need: new Set(need) }); };
+  const works = (key) => { open.delete(key); for (const [k, f] of open) if (f.need.delete(key) && !f.need.size) open.delete(k); };
   for (const c of commands) {
-    const key = `${c.cwd} ${analyse(c.command).test ?? essence(c.command)}`;
+    const whole = `${c.cwd} ${essence(c.command)}`;
+    if (c.state !== 'done') continue;
     if (analyse(c.command).isTest) {
       const { outcome } = testOutcome(c);
-      if (outcome === 'failed') { open.delete(key); open.set(key, c); } else if (outcome === 'passed') for (const [k, f] of open) if (analyse(f.command).isTest && folder(f) === folder(c) && covers(c.command, f.command)) open.delete(k);
-    } else if (c.state === 'done' && c.exit > 0) { if (!isProbe(c.command)) { open.delete(key); open.set(key, c); } } else if (c.state === 'done' && c.exit === 0 && provesSuccess(c.command)) { open.delete(key); for (const g of segments(c.command)) open.delete(`${c.cwd} ${essence(g.text)}`); }
+      if (outcome === 'failed') { const key = id(c.cwd, c.command); fail(key, c, [key]); } else if (outcome === 'unknown' && c.exit > 0) fail(whole, c, parts(c));
+      if (outcome === 'passed') { for (const [k, f] of open) if (f.need.size < 2 && analyse(f.c.command).isTest && folder(f.c) === folder(c) && covers(c.command, f.c.command)) open.delete(k); works(id(c.cwd, c.command)); }
+    } else if (c.exit > 0 && !isProbe(c.command)) fail(whole, c, parts(c));
+    if (c.exit === 0 && provesSuccess(c.command)) { open.delete(whole); for (const key of parts(c)) works(key); }
   }
-  const failed = [...open.values()].filter((c) => !shownTests.has(c));
+  const failed = [...open.values()].map((f) => f.c).filter((c) => !shownTests.has(c));
   if (failed.length > MAX.errors) problems.push(`${plural(failed.length - MAX.errors, 'earlier failed command')} ${failed.length - MAX.errors === 1 ? 'is' : 'are'} not listed`);
   for (const c of failed.slice(-MAX.errors)) result('error', `A command${where(c)} failed ${time(c.ended ?? c.time)} ${analyse(c.command).isTest ? `(${testOutcome(c).why})` : `with exit code ${c.exit}`} and was not clearly seen to succeed later`, c, 'failed', lastLines(c.output));
   for (const c of all.filter((x) => x.state === 'open').slice(-2)) add('error', 'A command was started and no result was recorded; the session stopped first', from(c), { type: 'opinion', log: true, why: 'whether it finished is unknown' }, { command: c.command });

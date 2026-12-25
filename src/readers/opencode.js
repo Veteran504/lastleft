@@ -126,7 +126,7 @@ export function read(ref) {
         if (!p) continue;
         const time = p.time?.completed || p.state?.time?.end || Number(row.time_updated) || at;
         if (p.type === 'text' && typeof p.text === 'string' && p.text.trim()) s.events.push({ type: 'say', text: plain(p.text), time, src: pSrc(row) });
-        if (p.type === 'text' && p.text) s.last = 'say'; else if (p.type === 'tool') { s.last = 'tool'; s.tools = (s.tools ?? 0) + 1; }
+        if (p.type === 'text' && p.text) s.last = 'say'; else if (p.type === 'tool') { s.last = 'tool'; s.tools = (s.tools ?? 0) + 1; if (/\.lastleft[\\/](?:HANDOFF\.md|handoff\.json)$/i.test(p.state?.input?.path ?? p.state?.input?.filePath ?? '')) s.readHandoff = time || s.readHandoff; }
         if (p.type === 'tool') { try { tool(s, p, time, pSrc(row), ref); } catch (e) { if (!(e instanceof TypeError)) throw e; odd++; } }
         if (time) s.end = Math.max(s.end ?? 0, time);
       }
