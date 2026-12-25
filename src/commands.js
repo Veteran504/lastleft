@@ -52,6 +52,7 @@ const strip = (s) => {
   let t = s.replace(/^[({&\s]+/, '').replace(/^(?:do|then|else|if|while|!)\s+/, ''), prev;
   // "C:/Program Files/nodejs/node.exe" --test
   t = t.replace(/^"([^"]+)"|^'([^']+)'/, (m, x, y) => (x ?? y).replace(/^.*[\\/]/, ''));
+  t = t.replace(/^(?:\S*[\\/])?(npm|npx|pnpm|pnpx|yarn|bun|bunx|node)\.(?:cmd|exe|ps1)(?=\s|$)/i, '$1');
   do {
     prev = t;
     t = t.replace(/^[A-Za-z_]\w*=(?:"[^"]*"|'[^']*'|\S*)\s+/, '').replace(/^\$env:\w+\s*=\s*\S+\s*/, '')
@@ -177,6 +178,7 @@ export function testsOnly(cmd, shell, cwd = '.') {
   for (const [i, s] of all.slice(0, last + 1).entries()) {
     // Redirections go: what the tests print is wanted here, not in a file.
     const t = s.text.replace(/\s+(?:\d|&|\*)?>&\d(?=\s|$)|\s+(?:\d|&|\*)?>>?\s*(?:"[^"]*"|'[^']*'|[^\s"']+)(?=\s|$)/g, '').trim(), test = isTestSegment(t), [half, none] = unquoted(t), before = all[i - 1]?.sep;
+    if (ps && /^["'&]/.test(t)) return null; // `& "C:\npm.cmd" test` lost its `&`
     if (/^(?:[({!]|(?:do|done|then|else|elif|fi|if|while|until|for|foreach|case|esac|function|select|try|switch|popd|eval|trap|alias|unset|sudo|doas|runas)\b)/i.test(none) || /^[\w-]+\s*\(\)/.test(none)) return null;
     if (/^(?:cd|pushd|Set-Location)(?=\s|$)/.test(t)) { const to = target(t); if (!to || before === '||' || before === '|') return null; dir = path.resolve(dir, fromBash(to)); continue; }
     if (test) {
@@ -234,5 +236,5 @@ export function testOutcome(c) {
   if (c.exit === 0 && a.zeroMeansPass && !c.masked) return { outcome: 'passed', why: 'exit code 0', summary: s?.line };
   if (s?.trouble) return { outcome: 'unknown', why: `${said}, but also "${s.trouble.slice(0, 120)}"`, summary: s.line };
   if (s) return { outcome: 'passed', why: said, summary: s.line };
-  return { outcome: 'unknown', why: 'the exit code belongs to another part of the command line and the output has no test summary' };
+  return { outcome: 'unknown', why: c.exit == null && c.why ? c.why : 'the exit code belongs to another part of the command line and the output has no test summary' };
 }

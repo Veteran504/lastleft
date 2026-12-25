@@ -75,7 +75,7 @@ lastleft check            # nothing is run
 lastleft check --rerun    # shows the recorded test command, then runs it again
 ```
 
-`--rerun` runs only the tests, in their folder. Whatever else was on that command line (`git push`, a script that edits files) is left out. If it isn't certain that only tests would run (a loop, a subshell, a variable, a flag that rewrites snapshots), it says so and runs nothing.
+`--rerun` runs only the tests, in their folder. Whatever else was on that command line (`git push`, a script that edits files) is left out. If it isn't certain that only tests would run (a loop, a subshell, a variable, a flag that rewrites snapshots), it says so and runs nothing. Commands from OpenCode on Windows run in PowerShell, as they do there.
 
 | Command | Does |
 |---|---|
@@ -134,7 +134,7 @@ The full path (stop, rescue, break a file, resume, finish in a fresh session) wa
 - A changed file is only a reason to look again. Saving a file without changing it after a test run also counts, because the log can't tell the difference. The other way round, a file copied in with an old date after the tests isn't noticed.
 - It lists up to 5 requests (always the first and the last), 4 rounds of answers, 60 files, 5 failed commands and 8 other commands, and says how many it left out. It looks for sessions that were started in the project's folder or below it; for one started elsewhere, use `--session`. Work done by subagents is seen through git, not through their logs.
 - Agreed plans were tried with made-up sessions only.
-- If you rewound a Claude Code conversation, requests from the abandoned part can still be listed.
+- If you rewound a Claude Code conversation, requests from the abandoned part can still be listed. Messages you have undone in OpenCode are left out, and the handoff says so.
 
 ## Similar tools
 

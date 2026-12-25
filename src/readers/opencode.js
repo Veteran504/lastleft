@@ -40,7 +40,10 @@ export class Database {
     if (live && !fs.existsSync(`${file}-shm`)) throw new Error('OpenCode did not close it properly; start OpenCode once, then try again');
     const url = pathToFileURL(file);
     if (!live) url.searchParams.set('immutable', '1');
-    this.db = new sqlite.DatabaseSync(live ? file : url, { readOnly: true, timeout: 5000 });
+    // While OpenCode is using it, not even the shared index beside the database is written to. Where that can't be done, SQLite reads it its usual way.
+    if (live) url.searchParams.set('readonly_shm', '1');
+    const open = (at) => { const db = new sqlite.DatabaseSync(at, { readOnly: true, timeout: 5000 }); try { db.prepare('SELECT * FROM session_v2 LIMIT 1').get(); } catch (e) { if (!/no such table/.test(e.message)) { db.close(); throw e; } } return db; };
+    try { this.db = open(url); } catch (e) { if (!live) throw e; this.db = open(file); }
     const k = sqlite.constants;
     if (this.db.setAuthorizer && k?.SQLITE_READ !== undefined) {
       this.db.setAuthorizer((action, table) => (action === k.SQLITE_SELECT || action === k.SQLITE_FUNCTION || (action === k.SQLITE_READ && TABLES.includes(table)) ? k.SQLITE_OK : k.SQLITE_DENY));
@@ -99,7 +102,10 @@ export function read(ref) {
   const away = new Map();
   using(ref.file, (db) => {
     const v2 = ref.table === 'session_v2';
-    const messages = db.rows(v2 ? 'session_message' : 'message', { session_id: ref.id }, v2 ? ['seq'] : ['time_created', 'id']) ?? [];
+    let messages = db.rows(v2 ? 'session_message' : 'message', { session_id: ref.id }, v2 ? ['seq'] : ['time_created', 'id']) ?? [];
+    // Messages the user has undone are still there until the session goes on.
+    const revert = json(db.rows(ref.table, { id: ref.id })?.[0]?.revert), cut = revert?.messageID ? messages.findIndex((m) => m.id === revert.messageID) : -1;
+    if (cut >= 0) { s.problems.push(`${messages.length - cut} message${messages.length - cut > 1 ? 's' : ''} at the end of the OpenCode session had been undone and ${messages.length - cut > 1 ? 'are' : 'is'} left out`); messages = messages.slice(0, cut); }
     const parts = db.rows(v2 ? 'session_part' : 'part', { session_id: ref.id }, v2 ? ['ordinal'] : ['id']) ?? [];
     const byMessage = new Map();
     for (const p of parts) { if (!byMessage.has(p.message_id)) byMessage.set(p.message_id, []); byMessage.get(p.message_id).push(p); }
@@ -129,6 +135,12 @@ export function read(ref) {
         if (typeof d.metadata.exit === 'number') Object.assign(e, { state: 'done', away: true, exit: d.metadata.exit, why: null, ended: at || e.ended, output: plain(n ? out.slice(-n) : '').slice(-TAIL), src: mSrc });
         continue;
       }
+      // A command the user ran there.
+      if (kind === 'shell' && typeof d.command === 'string') {
+        const out = typeof d.output === 'string' ? d.output : [].concat(d.output?.text ?? d.output?.content ?? []).map((x) => x?.text ?? x).join('\n'), done = typeof d.exit === 'number';
+        s.events.push({ type: 'command', command: d.command, cwd: path.resolve(ref.cwd), shell: shellOf(d.command), state: done ? 'done' : 'open', exit: done ? d.exit : null, why: done ? null : 'no result was recorded', output: plain(out).slice(-TAIL), time: at, ended: d.time?.completed || at, src: mSrc });
+        continue;
+      }
       if (kind === 'idle' && d.error) { s.last = 'stop'; s.events.push({ type: 'stop', text: plain(d.error.message || d.error.type), limit: d.error.status === 429 || /limit/i.test(d.error.type || ''), time: at, src: mSrc }); continue; }
       if (kind !== 'assistant') continue;
       if (!v2 && d.summary === true) { const x = mine.find((m) => m.p?.type === 'text' && typeof m.p.text === 'string' && m.p.text.trim()); if (x) s.events.push({ type: 'summary', text: plain(x.p.text).trim(), time: at, src: pSrc(x.row) }); continue; }
@@ -152,24 +164,33 @@ export function read(ref) {
 }
 
 const str = (x) => (typeof x === 'string' ? x : null);
+/** OpenCode doesn't record the shell. On Windows it takes PowerShell, unless it is told otherwise. */
+const shellOf = (c) => (process.platform !== 'win32' || /<<-?\s*['"]?\w|\/dev\/null|(?:^|[\s;&|])(?:export\s+\w+=|source\s|\[\[|fi(?=\s|;|$)|done(?=\s|;|$))|^\s*\w+=\S*\s+\w/.test(c) ? 'bash' : 'powershell');
+/** Subagents that only look around. */
+const LOOKS = /^(?:explore|plan|scout)$/i;
 function tool(s, p, time, src, ref, away) {
   const name = p.name ?? p.tool, st = p.state ?? {}, i = st.input ?? {}, meta = st.metadata ?? {};
   const cwd = path.resolve(ref.cwd, i.workdir || '.');
   const ok = st.status === 'completed';
   if ((name === 'shell' || name === 'bash') && typeof i.command === 'string') {
-    const e = { type: 'command', command: i.command, cwd, shell: null, state: 'open', exit: null, why: 'the session stopped before a result was recorded', time: p.time?.ran || p.time?.created || st.time?.start || time, src };
+    const e = { type: 'command', command: i.command, cwd, shell: shellOf(i.command), state: 'open', exit: null, why: 'the session stopped before a result was recorded', time: p.time?.ran || p.time?.created || st.time?.start || time, src };
     e.output = plain(Array.isArray(st.content) ? st.content.map((c) => c?.text ?? '').join('\n') : st.output ?? '').slice(-TAIL);
     const exit = typeof meta.exit === 'number' ? meta.exit : null;
     if (ok || st.status === 'error') {
       e.ended = time;
       if (exit !== null) { e.state = 'done'; e.exit = exit; e.why = null; }
       else if (meta.status === 'running') { e.state = 'background'; e.output = ''; e.why = 'it was sent to the background and its result is not in this record'; if (meta.shellID) away.set(meta.shellID, e); }
-      else { e.state = ok ? 'cut' : 'refused'; e.why = ok ? 'the record has no exit code' : 'it did not run or gave no exit code'; }
+      else { e.state = ok ? 'cut' : 'refused'; e.why = ok ? 'the record has no exit code' : /reject|denied/i.test(st.error?.type ?? '') ? 'it was refused, so it did not run' : 'it did not run or gave no exit code'; }
     }
     s.events.push(e);
     return;
   }
-  if (!ok) return;
+  if (name === 'execute' || (name === 'subagent' && !LOOKS.test(i.agent ?? ''))) s.worked = true;
+  if (!ok) {
+    const asks = name === 'question' && Array.isArray(i.questions) ? i.questions.map((q) => plain(q?.question)).filter(Boolean).join('\n') : '';
+    if (asks || (name === 'subagent' && st.status !== 'error')) s.events.push({ type: 'open', what: asks ? 'question' : 'subagent', text: asks || plain(i.description ?? i.prompt ?? '').slice(0, 600), time, src });
+    return;
+  }
   if (name === 'question' && Array.isArray(i.questions) && Array.isArray(meta.answers)) {
     const pairs = i.questions.map((q, n) => ({ q: plain(q?.question), a: plain([].concat(meta.answers[n] ?? []).join(', ')), choices: (Array.isArray(q?.options) ? q.options : []).map((x) => String(x?.label ?? '')) })).filter((x) => x.a);
     if (pairs.length) s.events.push({ type: 'answer', pairs, time, src });
@@ -187,7 +208,7 @@ function tool(s, p, time, src, ref, away) {
       else if (mv && cur) cur.file = mv[1].trim();
       else if (cur?.lines && l.startsWith('+')) cur.lines.push(l.slice(1));
     }
-    for (const f of files) s.events.push({ type: 'edit', file: path.resolve(cwd, f.file), text: f.lines?.join('\n') ?? null, by: 'the agent', time, src });
+    for (const f of files) s.events.push({ type: 'edit', file: path.resolve(cwd, f.file), text: f.lines?.join('\n') ?? null, by: 'the agent', ...(!f.lines && { deleted: 'deleted' }), time, src });
   } else if (name === 'todowrite' && Array.isArray(i.todos)) s.events.push({ type: 'todo', all: i.todos.map((x) => ({ text: plain(x?.content), done: ['completed', 'cancelled'].includes(x?.status) })), time, src });
 }
 

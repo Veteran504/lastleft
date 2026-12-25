@@ -6,7 +6,7 @@ import { inside, list, plain, plural, realOr } from './util.js';
 import { redact } from './redact.js';
 import { commitsBetween, diffSnapshots, gitState, hashFiles, snapshot, statusWord } from './git.js';
 import { linesPresent } from './build.js';
-import { analyse, display, segments, testOutcome, testsOnly } from './commands.js';
+import { analyse, display, segments, testOutcome, testsOnly, testSummary } from './commands.js';
 import { readerFor } from './readers/index.js';
 
 const ok = (evidence) => ({ status: 'confirmed', evidence });
@@ -100,9 +100,12 @@ export function gitBash() {
   const b = r.status === 0 && path.resolve(r.stdout.trim(), '..', '..', '..', 'bin', 'bash.exe');
   return b && fs.existsSync(b) ? b : null;
 }
+let pwsh;
+/** The newer PowerShell, when it is installed. */
+const hasPwsh = () => (pwsh ??= spawnSync('pwsh', ['-NoProfile', '-Command', 'exit 0'], { windowsHide: true, timeout: 20000 }).status === 0);
 export function shellFor(kind) {
   const win = process.platform === 'win32';
-  if (kind === 'powershell') return { name: 'PowerShell', file: win ? 'powershell.exe' : 'pwsh', args: ['-NoProfile', '-NonInteractive', '-Command'] };
+  if (kind === 'powershell') return { name: 'PowerShell', file: win && !hasPwsh() ? 'powershell.exe' : 'pwsh', args: ['-NoProfile', '-NonInteractive', '-Command'] };
   const bash = win ? gitBash() : 'bash';
   return bash ? { name: win ? 'Git Bash' : 'bash', file: bash, args: ['-c'] } : null;
 }
@@ -122,6 +125,8 @@ export function rerun(statement, project, { timeout, say }) {
   const r = spawnSync(sh.file, [...sh.args, command], { cwd, env, encoding: 'utf8', timeout: timeout * 1000, maxBuffer: 1 << 28, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   if (r.error) return unknown(r.error.code === 'ETIMEDOUT' ? `run again now, but stopped after ${timeout} seconds` : `it could not be started: ${plain(r.error.message)}`);
   const output = redact(plain(`${r.stdout}\n${r.stderr}`));
+  // The shell didn't know the command: that says nothing about the project.
+  if (r.status && !testSummary(output) && (r.status === 127 || /command not found|is not recognized as (?:the|a) name of/i.test(output.slice(0, 2000)))) return { ...unknown(`run again now, but a command was not found in ${sh.name}`), output: output.trim().split('\n').slice(0, 3).join('\n').slice(0, 300), ran: true };
   const got = isTest ? testOutcome({ command, state: 'done', exit: r.status, output }) : { outcome: r.status === 0 ? 'passed' : 'failed', why: `exit code ${r.status}` };
   const tail = output.split('\n').filter((l) => l.trim()).slice(-8).join('\n').slice(-700);
   if (got.outcome === 'unknown') return { ...unknown(`run again now, but the result is unclear: ${got.why}`), output: tail, ran: true };

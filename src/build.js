@@ -118,6 +118,8 @@ export function build({ project, session, notes = [], problems = [], live = fals
     const plan = pick('plan').findLast((e) => e.text && e.agreed !== false), sum = pick('summary').at(-1);
     if (plan) add('plan', `The plan the agent presented ${time(plan.time)}, ${plan.agreed ? 'and the user agreed to' : 'with no answer in the record'}`, from(plan), { type: 'opinion', log: true, why: 'how much of a plan is done is not recorded' }, { quote: cutTo(plan.text, MAX.plan), time: plan.time, of: session.id, agreed: plan.agreed });
     if (sum) add('summary', `The agent's own summary, ${time(sum.time)}, when the session had become too long; what was open then${after(sum) ? ` (${after(sum)} came after it)` : ''}`, from(sum), { type: 'opinion', log: true, why: "the agent's own words, not facts" }, { quote: cutTo(openParts(sum.text), 3000) });
+    const waits = pick('open').at(-1), then = waits && events.slice(events.indexOf(waits) + 1);
+    if (waits && !then.some((e) => ['say', 'request', 'answer'].includes(e.type))) add('next', waits.what === 'question' ? 'The agent had asked this, and it was not answered' : 'A subagent was at work on this when the session stopped', from(waits), { type: 'opinion', log: true, why: 'what was open can only be read in the log' }, { quote: waits.text });
     const todo = openTodos(pick('todo'));
     if (todo.open.length) add('next', `Still open on the agent's own to-do list (${plural(todo.open.length, 'item')})`, from(todo.event), { type: 'opinion', log: true }, { quote: todo.open.map((t) => `- ${t}`).join('\n') });
   }
@@ -156,7 +158,7 @@ export function build({ project, session, notes = [], problems = [], live = fals
   const hashes = hashFiles(project.root, listed.map((f) => f.rel), project.git);
   for (const f of listed) {
     const abs = path.resolve(project.root, f.rel), hash = hashes[f.rel], bits = [];
-    if (f.last) bits.push(`${f.last.deleted ?? 'edited'} by ${f.last.by} ${time(f.last.time)}`); else if (prior?.files.has(f.rel)) bits.push('edited in the session before');
+    if (f.last) bits.push(`${(hash === null && f.last.deleted) || 'edited'} by ${f.last.by} ${time(f.last.time)}`); else if (prior?.files.has(f.rel)) bits.push('edited in the session before');
     const lead = [f.rel, bits.join('; ')].filter(Boolean).join(': ');
     const word = statusWord(state?.files.get(f.rel));
     if (word) bits.push(/^[0-9a-f]+\+/.test(hash ?? '') ? 'a submodule with uncommitted changes inside' : word); else if (hash === null) bits.push('no longer there'); else if (project.git && f.last && !path.isAbsolute(f.rel)) bits.push('no uncommitted changes');
@@ -232,7 +234,7 @@ export function build({ project, session, notes = [], problems = [], live = fals
   const failed = [...open.values()].map((f) => f.c).filter((c) => !shownTests.has(c));
   if (failed.length > MAX.errors) problems.push(`${plural(failed.length - MAX.errors, 'earlier failed command')} ${failed.length - MAX.errors === 1 ? 'is' : 'are'} not listed`);
   for (const c of failed.slice(-MAX.errors)) result('error', `A command${where(c)} failed ${time(c.ended ?? c.time)} ${analyse(c.command).isTest ? `(${testOutcome(c).why})` : `with exit code ${c.exit}`} and was not clearly seen to succeed later`, c, 'failed', lastLines(c.output));
-  for (const c of all.filter((x) => x.state === 'open').slice(-2)) add('error', 'A command was started and no result was recorded; the session stopped first', from(c), { type: 'opinion', log: true, why: 'whether it finished is unknown' }, { command: c.command, show: display(c.command) });
+  for (const c of all.filter((x) => x.state === 'open' && !(live && /\blastleft\b.*\ssave\b/.test(x.command))).slice(-2)) add('error', 'A command was started and no result was recorded; the session stopped first', from(c), { type: 'opinion', log: true, why: 'whether it finished is unknown' }, { command: c.command, show: display(c.command) });
   const shown = new Set([...shownTests, ...failed]);
   for (const c of all.filter((x) => !shown.has(x) && x.state !== 'open').slice(-MAX.commands)) {
     const how = c.state === 'done' ? (c.exit === null ? `finished (${c.why})` : `ended with exit code ${c.exit}`) : `has no known result: ${c.why}`;

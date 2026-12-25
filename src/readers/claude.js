@@ -137,6 +137,7 @@ const SHELLS = { Bash: 'bash', PowerShell: 'powershell' };
 export function read(ref) {
   const s = { app, label, id: ref.id, cwd: ref.cwd, file: ref.file, start: null, end: null, events: [], problems: [] };
   const open = new Map(), away = new Map();
+  let byUser = null;
   let lineNo = 0, bad = 0, odd = 0, known = 0, cut = false, end = 0;
   const add = (e, d, buf, offset) => s.events.push({
     ...e, time: Date.parse(d.timestamp) || null,
@@ -164,6 +165,12 @@ export function read(ref) {
     const cwd = typeof d.cwd === 'string' ? d.cwd : ref.cwd || '.';
     if (d.type === 'user' && !d.isSidechain && /^\[Request interrupted/.test(textOf(d.message?.content).trim())) { s.last = 'esc'; return; }
     if (d.isCompactSummary && !d.isSidechain) { const t = plain(textOf(d.message?.content)).trim(); if (t) add({ type: 'summary', text: t }, d, buf, offset); return; }
+    // "! npm test": a command the user ran. Its output comes in the next record, an exit code never.
+    if (d.type === 'user' && !d.isSidechain) {
+      const t = textOf(d.message?.content).trim(), typed = /^<bash-input>([\s\S]*?)<\/bash-input>/.exec(t)?.[1];
+      if (typed) { add({ type: 'command', command: typed, cwd, shell: 'bash', state: 'done', exit: null, output: '', why: 'the user ran it, and no exit code is recorded' }, d, buf, offset); byUser = s.events.at(-1); return; }
+      if (/^<bash-std(?:out|err)>/.test(t)) { if (byUser) { byUser.output = plain(t.replace(/<\/?bash-std(?:out|err)>/g, '\n')).slice(-TAIL); byUser.ended = Date.parse(d.timestamp) || null; byUser = null; } return; }
+    }
     const ask = requestText(d);
     if (ask) { s.last = 'request'; add({ type: 'request', text: ask }, d, buf, offset); return; }
     if (d.type === 'system') { if (d.bashEditDiff) shellEdits(d.bashEditDiff, cwd, d, buf, offset); return; }
@@ -181,7 +188,8 @@ export function read(ref) {
           open.set(b.id, { event: s.events.at(-1) });
         } else if (EDITS.has(b.name)) open.set(b.id, { edit: { file: i.file_path || i.notebook_path, text: editText(b.name, i) } });
         else if (b.name === 'TodoWrite' && Array.isArray(i.todos)) add({ type: 'todo', all: i.todos.map((x) => ({ text: plain(x?.content), done: x?.status === 'completed' })) }, d, buf, offset);
-        else if (b.name === 'AskUserQuestion') open.set(b.id, { asked: Array.isArray(i.questions) ? i.questions : [] });
+        else if (b.name === 'AskUserQuestion') open.set(b.id, { asked: Array.isArray(i.questions) ? i.questions : [], at: [d, buf, offset], line: lineNo });
+        else if (b.name === 'Task' || b.name === 'Agent') { if (!/^(?:explore|plan|claude-code-guide)$/i.test(i.subagent_type ?? '')) s.worked = true; open.set(b.id, { agent: String(i.description ?? i.prompt ?? ''), at: [d, buf, offset], line: lineNo }); }
         else if (b.name === 'ExitPlanMode') { add({ type: 'plan', text: plain(i.plan), agreed: null }, d, buf, offset); open.set(b.id, { plan: s.events.at(-1) }); }
         else if (b.name === 'TaskCreate' && i.subject) open.set(b.id, { task: plain(i.subject) });
         else if (b.name === 'TaskUpdate' && i.taskId && i.status) add({ type: 'todo', id: String(i.taskId), done: i.status === 'completed' || i.status === 'deleted' }, d, buf, offset);
@@ -208,6 +216,11 @@ export function read(ref) {
   };
   // One record of an unknown shape must not cost the rest of the session.
   eachLine(ref.file, (...a) => { try { record(...a); } catch (e) { if (!(e instanceof TypeError)) throw e; odd++; } });
+  for (const o of open.values()) {
+    const text = o.asked ? o.asked.map((q) => plain(q?.question)).filter(Boolean).join('\n') : o.agent;
+    // One that was broken off long ago is not what the session was waiting for.
+    if (text && o.at && !s.events.some((e) => e.src.line > o.line && ['say', 'request', 'answer'].includes(e.type))) s.events.push({ type: 'open', what: o.asked ? 'question' : 'subagent', text: plain(text).slice(0, 600), time: Date.parse(o.at[0].timestamp) || null, src: { app, file: ref.file, line: o.line, offset: o.at[2], length: o.at[1].length, sha: sha(o.at[1]) } });
+  }
   s.mark = { file: ref.file, offset: end };
   if (bad) s.problems.push(`${bad} damaged line${bad > 1 ? 's' : ''} in the session file could not be read and ${bad > 1 ? 'were' : 'was'} skipped`);
   if (odd) s.problems.push(`${odd} record${odd > 1 ? 's' : ''} in the session file had an unexpected shape and may be missing here`);
