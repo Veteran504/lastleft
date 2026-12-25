@@ -122,10 +122,10 @@ It doesn't guess. `npm test | tail` hides the exit code of the tests, so unless 
 
 Both formats are undocumented and can change. If one can't be read, you still get a handoff from git, and it says what is missing.
 
-Tried for real on Windows, with a file broken on purpose between the two sessions:
+Tried for real on Windows:
 
-- from Claude Code to Claude Code, from Claude Code to OpenCode, and from OpenCode to OpenCode, where the first session was killed in the middle of a step;
-- with `setup`: a new Claude Code session (`claude -p`) was told only "Please carry on", and finished the work;
+- stop, rescue, break a file, resume, and finish in a fresh session: from Claude Code to Claude Code, from Claude Code to OpenCode, and from OpenCode to OpenCode, where the first session was killed in the middle of a step;
+- with `setup`: a new Claude Code session (`claude -p`) was told only "Please carry on", and finished the work, the broken file included;
 - a task cut off twice: the third session was told only "carry on", and still wrote the README in German, a wish from the first request, two sessions earlier.
 
 The automated tests run on Windows, macOS and Linux with made-up sessions.
