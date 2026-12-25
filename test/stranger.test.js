@@ -1,0 +1,83 @@
+/** Cases found by someone who used the tool for the first time. */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { claude, fs, HAS_SQLITE, old, opencode, path, world } from './helpers.js';
+import { covers, essence, isProbe, testOutcome } from '../src/commands.js';
+import { redact } from '../src/redact.js';
+import { nextStep } from '../src/build.js';
+import { main } from '../src/cli.js';
+
+const H = 3600e3, TASK = 'Build an invoice importer: never delete rows, use Decimal';
+const quotes = (w, kind = 'request') => w.handoff().statements.filter((s) => s.kind === kind).map((s) => s.quote);
+
+test('a handoff after a handoff still knows the task, its notes and its files', { skip: !HAS_SQLITE }, async () => {
+  const w = world(); old(w); const a = claude(w, { start: Date.now() - 5 * H }).ask(TASK).create('src/import.js', 'export const a = 1;\n').say('Next, the tests.').limit().save();
+  w.env.CLAUDE_CODE_SESSION_ID = a.id; await w.run('save', '--dead-end', 'csv-parse is too slow'); delete w.env.CLAUDE_CODE_SESSION_ID;
+  const o = await opencode(w, { start: Date.now() - 2 * H }); o.ask('Run `lastleft resume` and carry on from there.').shell('npx lastleft resume', 0, '# Briefing').edit('src/import.js', '= 1', '= 2').say('Half done.').close();
+  await w.run('rescue');
+  assert.deepEqual(quotes(w), [TASK, 'Run `lastleft resume` and carry on from there.']); assert.match(w.markdown(), /From the session before \(Claude Code/); assert.ok(quotes(w, 'note').includes('csv-parse is too slow'));
+  const c = await w.check(); assert.equal(c.get('request', /invoice/).status, 'confirmed'); assert.match((await w.run('resume')).out, /What was asked, word for word[\s\S]*never delete rows/);
+  await w.run('rescue'); assert.deepEqual(quotes(w), [TASK, 'Run `lastleft resume` and carry on from there.'], 'making it again changes nothing');
+  claude(w, { id: 'cccccccc-0000-0000-0000-000000000000', start: Date.now() - H }).ask('Run lastleft resume, please').bash('lastleft resume').bash('npm test').limit().save(); await w.run('rescue'); assert.equal(quotes(w)[0], TASK, 'also the third in a row');
+});
+test('hook: two cut-offs in a row, and the task is still there', async () => {
+  const w = world(); old(w); claude(w, { start: Date.now() - 5 * H }).ask(TASK).create('src/a.js', 'export const a = 1;\n').limit().save();
+  const start = async (id) => { let out = ''; await main(['hook'], { env: w.env, out: (s) => { out += s; }, err: () => {}, input: () => JSON.stringify({ session_id: id, cwd: w.root, hook_event_name: 'SessionStart', source: 'startup' }) }); return JSON.parse(out).hookSpecificOutput.additionalContext; };
+  const id = 'dddddddd-0000-0000-0000-000000000000'; assert.match(await start(id), /never delete rows/); claude(w, { id, start: Date.now() - H }).ask('carry on').bash('npm test').limit().save();
+  const t = await start('eeeeeeee-0000-0000-0000-000000000000'); assert.match(t, /never delete rows/); assert.match(t, /src\/a\.js: edited in the session before/);
+});
+test('an unrelated new session does not inherit the old task', async () => {
+  const w = world(); old(w); claude(w, { start: Date.now() - 5 * H }).ask(TASK).bash('npm test').limit().save(); await w.run('rescue');
+  claude(w, { id: 'ffffffff-0000-0000-0000-000000000000', start: Date.now() - H }).ask('Rename the project').bash('npm test').limit().save(); await w.run('rescue'); assert.deepEqual(quotes(w), ['Rename the project']);
+});
+
+test('a test whose name mentions errors is not a failed run', () => {
+  const run = (command, output, exit = 0) => testOutcome({ command, output, exit, state: 'done' }).outcome;
+  for (const [c, o] of [['npm test', '✓ shows 2 errors when empty (4 ms)\nTests: 5 passed, 5 total'], ['npx vitest run --reporter=verbose', ' ✓ src/a.test.js > lists 3 failed jobs 2ms\n Tests  4 passed (4)'], ['npx mocha', '  ✓ reports 1 failing item\n\n  3 passing (9ms)'], ['pytest -q', 'WARNING retried after 2 errors\n3 passed in 0.02s']]) { assert.equal(run(c, o), 'passed', c); assert.equal(run(`${c} | tail`, o), 'passed', `${c} | tail`); }
+  for (const o of ['Tests: 1 failed, 4 passed, 5 total', ' Tests  1 failed | 3 passed (4)', '=== 1 failed, 3 passed in 0.12s ===', '2 errors in 0.10s', '  2 passing (3ms)\n  1 failing', '  1 failed\n  3 passed (2.1s)', 'FAIL\texample.com/x\t0.2s']) assert.equal(run('npm test | tail', o), 'failed', o);
+  assert.equal(run('npm test', '# fail 2'), 'unknown', 'exit code and output disagree');
+});
+test('the confirmed list says what git says now, not then', async () => {
+  const w = world(); old(w); claude(w).ask('go').edit('src/sum.js', 'a - b', 'a + b').save(); await w.run('rescue'); w.git('commit', '-qam', 'Fix');
+  const o = (await w.run('resume')).out; assert.match(o, /src\/sum\.js: edited by the agent [^;]*; committed or unchanged in git/); assert.ok(!/sum\.js.*not committed/.test(o));
+});
+test('next step: only the last message counts, with the question at its end, in any language', () => {
+  const at = (...t) => nextStep(t.flatMap((x) => (typeof x === 'string' ? [{ type: 'say', text: x }] : [x]))), cmd = { type: 'command' };
+  let s = at("Now I'll commit the fix.", cmd, 'Committed. Everything you asked for is finished.'); assert.equal(s.stated, false); assert.match(s.text, /Everything you asked for/);
+  s = at("I'll read the config first.", cmd, 'Redis or in memory.\n\nWhich one do you want?'); assert.match(s.text, /Redis[\s\S]*Which one/);
+  s = at('Fertig.\n\nAls Nächstes schreibe ich die Tests.\n\nDanach die Doku.'); assert.match(s.text, /Als Nächstes[\s\S]*Doku/);
+  s = at('Done with a.\n\nNext, I will write b.\n\nIs that fine?', cmd, { type: 'edit' }, { type: 'edit' }); assert.equal(s.stated, true); assert.match(s.text, /^Next, I will write b\.[\s\S]*fine\?$/); assert.equal(s.since, '1 command and 2 edits');
+});
+test('"Not resolved" holds failures, not answers and not what was solved in another form', async () => {
+  const w = world(); old(w); const s = claude(w).ask('go'), fail = (c) => s.bash(c, { exit: 1, output: 'no' });
+  fail('pytest tests/test_calc.py -x'); fail(`cd "${w.root}" && npm run build`); fail('npm run lint 2>&1 | tail -5'); for (const c of ['command -v poetry', 'python3 -c "import pandas"', 'git show HEAD:nope.js', 'sed -n 1,5p nope', 'node -e "x"']) fail(c); fail('npm run deploy');
+  s.bash('pytest', { output: '3 passed in 0.1s' }).bash('npm run build').bash('npm run lint').save(); await w.run('rescue');
+  assert.deepEqual(w.handoff().statements.filter((x) => x.kind === 'error').map((x) => x.command), ['npm run deploy']);
+  assert.equal(essence('cd /x && FOO=1 npm run a 2>&1 | tail -3'), 'FOO=1 npm run a'); assert.ok(covers('npm test', 'npm test -- a.test.js')); assert.ok(!covers('npm run test:unit', 'npm run test:e2e')); assert.ok(isProbe('git status | head')); assert.ok(!isProbe('git push'));
+});
+test('old failures come last in the briefing, and are not called confirmed results', async () => {
+  const w = world(); old(w); claude(w).ask('go').bash('npm run deploy', { exit: 1, output: 'denied' }).edit('src/sum.js', 'a - b', 'a + b').save(); await w.run('rescue');
+  const o = (await w.run('resume')).out; assert.ok(o.indexOf('Failed earlier; files have changed since') > o.indexOf('What was asked')); const top = o.slice(0, o.indexOf('What was asked')); assert.ok(!top.includes('npm run deploy'));
+});
+test('requests with code and plain sentences stay readable', () => {
+  for (const t of ['interface User { password: string; token: string | null }', 'const token = await getToken(user)', 'The password: field must stay required', 'token = req.body.token;', 'apiKey: process.env.KEY', 'password: String,', 'def login(password: str, token: Optional[str])', 'secret: true', 'password = hash(input)']) assert.equal(redact(t), t);
+  for (const t of ['password: correcthorse', 'token=abcd1234efgh', 'password = hunter22', "password: 'hunter22'", 'API_KEY=qwertzuiop', 'secret: x9$kd!2']) assert.match(redact(t), /\[hidden\]/, t);
+});
+test('the first request is always listed, short replies give way, and what is left out is counted', async () => {
+  const w = world(), s = claude(w).ask(TASK); for (const t of ['yes', 'ok go on', 'continue', 'Also add a dry-run option that prints the rows', 'yes', 'fine', 'no', 'go', 'and now the docs']) s.ask(t);
+  for (let i = 0; i < 8; i++) s.bash(`npm run job${i}`, { exit: 1, output: 'x' }); s.save(); const r = await w.run('rescue');
+  const q = quotes(w); assert.equal(q[0], TASK); assert.ok(q.some((x) => /dry-run/.test(x))); assert.equal(q.at(-1), 'and now the docs'); assert.equal(q.length, 5); assert.match(r.out, /5 more requests in the session are not listed/); assert.match(r.out, /3 earlier failed commands are not listed/);
+});
+test('an answered question does not hide the work, and the other sessions are named', { skip: !HAS_SQLITE }, async () => {
+  const w = world(); old(w); claude(w, { start: Date.now() - 5 * H }).ask(TASK).bash('npm test', { exit: 1, output: '# fail 2' }).say('Two tests fail.').save(); (await opencode(w, { start: Date.now() - H })).ask('What does sum do?').say('It adds.').close();
+  const r = await w.run('rescue'); assert.equal(quotes(w)[0], TASK); assert.match(r.out, /only answered a question/); assert.match(r.out, /ses_made0up1 .*OpenCode: What does sum do\?/);
+});
+test('resume keeps to 9,000 characters, --full shows all', async () => {
+  const w = world(), s = claude(w); for (let i = 0; i < 5; i++) s.ask(`Log ${i}\n${'2026-12-25 ERROR something long happened here\n'.repeat(90)}`); s.save(); await w.run('rescue');
+  assert.ok((await w.run('resume')).out.length <= 9001); assert.ok((await w.run('resume', '--full')).out.length > 15000);
+});
+test('several packages: every folder has its own last test run, and it is named', async () => {
+  const w = world(); for (const p of ['api', 'web']) w.write(`packages/${p}/a.js`, 'x\n'); old(w);
+  claude(w).ask('go').bash(`cd "${path.join(w.root, 'packages/api')}" && npm test`, { output: '# fail 0' }).bash(`cd "${path.join(w.root, 'packages/web')}" && npm test`, { exit: 1, output: '# fail 1' }).save(); await w.run('rescue');
+  const t = w.handoff().statements.filter((x) => x.kind === 'test').map((x) => x.text); assert.equal(t.length, 2); assert.ok(t.some((x) => /in packages\/api passed/.test(x)) && t.some((x) => /in packages\/web failed/.test(x)));
+});

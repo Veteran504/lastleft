@@ -57,7 +57,8 @@ const CHECKS = {
     if (c.hash === 'unreadable' || now === 'unreadable') return unknown('the file could not be read');
     if (now === null && c.missing) return unknown('the file is not there; the log does not show whether the agent deleted it or someone else did');
     if (now === c.hash && c.after) return changed(`it is as it was at the handoff, but not as the session left it${total ? `; ${c.present} of ${total} lines from the agent's last edit are in it` : ''}`);
-    if (now === c.hash) return ok(now === null ? 'the file is still absent' : `its content is the same as at the handoff${state && !path.isAbsolute(c.path) ? `; ${statusWord(state.files.get(c.path)) ?? 'committed or unchanged in git'}` : ''}`);
+    const word = state && !path.isAbsolute(c.path) ? statusWord(state.files.get(c.path)) ?? 'committed or unchanged in git' : null;
+    if (now === c.hash) return { ...ok(now === null ? 'the file is still absent' : `its content is the same as at the handoff${word ? `; ${word}` : ''}`), current: now === null ? 'not there' : word };
     if (now === null) return changed('the file is gone');
     if (c.hash === null) return changed('the file exists again');
     if (/^[0-9a-f]{40}/.test(c.hash) !== /^[0-9a-f]{40}/.test(now)) return unknown('the two fingerprints are of different kinds and cannot be compared');

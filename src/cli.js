@@ -2,11 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { plain, plural, realOr, slash, time, UserError, writeFileSafe } from './util.js';
-import { changeSettings, HOOK_LIMIT, isRunning, reasonToBrief, settingsFile, SINCE } from './auto.js';
+import { changeSettings, cutOff, HOOK_LIMIT, isRunning, reasonToBrief, settingsFile, SINCE } from './auto.js';
 import { DIR, excludeFromGit, isIgnored, openProject } from './git.js';
 import { findSessions, isCurrent, openSession, prepare, readerFor } from './readers/index.js';
 import { build, FORMAT } from './build.js';
 import { check, rerun } from './check.js';
+import { redact } from './redact.js';
 import { briefing, checkText, counts, handoffText } from './render.js';
 
 const HELP = `lastleft: pick up a coding session that stopped, and see what is still true.
@@ -32,6 +33,7 @@ Options for check and resume
   --rerun              Show the recorded test command, then run it again
   --rerun=<S12>        The same for one statement, by its number
   --timeout <seconds>  Time limit for a command that is run again (600)
+  --full               (resume) The whole briefing, however long; normally at most 9,000 characters
 
 Options for setup
   --user               For all your projects, not only this one
@@ -51,12 +53,12 @@ const OPTIONS = {
   session: { type: 'string' }, app: { type: 'string' }, goal: { type: 'string' }, next: { type: 'string' },
   'dead-end': { type: 'string', multiple: true }, note: { type: 'string', multiple: true },
   rerun: { type: 'string' }, timeout: { type: 'string' }, dir: { type: 'string' }, json: { type: 'boolean' },
-  user: { type: 'boolean' }, show: { type: 'boolean' }, remove: { type: 'boolean' },
+  full: { type: 'boolean' }, user: { type: 'boolean' }, show: { type: 'boolean' }, remove: { type: 'boolean' },
   help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
 };
 const ALLOWED = {
   rescue: ['session', 'app'], save: ['session', 'app', 'goal', 'next', 'dead-end', 'note'],
-  check: ['rerun', 'timeout'], resume: ['rerun', 'timeout'], setup: ['user', 'show', 'remove'], hook: [],
+  check: ['rerun', 'timeout'], resume: ['rerun', 'timeout', 'full'], setup: ['user', 'show', 'remove'], hook: [],
 };
 
 export async function main(argv, { env = process.env, out = (s) => process.stdout.write(s + '\n'), err = (s) => process.stderr.write(s + '\n'), input = () => fs.readFileSync(0, 'utf8') } = {}) {
@@ -94,18 +96,23 @@ function chooseSession(cmd, o, project, env, problems, auto = null) {
   const order = cmd === 'save' ? [...own, ...all.filter((r) => !own.includes(r))] : [...all.filter((r) => !own.includes(r)), ...own];
   const use = (ref, s, idle = 0) => ({ ref, session: s, others: all.length - 1, own: own.includes(ref), skipped: cmd === 'rescue' && own.length > 0 && !own.includes(ref), idle });
   // Trying again after a limit leaves newer sessions in which nothing happened. The work is in an older one.
-  let asked = null, idle = 0;
+  let asked = null, idle = 0, talk = null;
+  const did = (s) => s.events.some((e) => e.type === 'edit' || e.type === 'command');
   for (const ref of order.slice(0, 10)) {
     try {
       const s = readerFor(ref.app).read(ref);
-      if (s.events.some((e) => ['say', 'command', 'edit'].includes(e.type)) || (cmd === 'save' && own.includes(ref))) return use(ref, s, idle);
+      if (cmd === 'save' && own.includes(ref)) return use(ref, s, idle);
+      if (did(s)) { if (talk && talk.ref.updated - ref.updated > 3 * 864e5) return talk; return { ...use(ref, s, idle), talk: talk?.ref }; }
+      // A question that was answered is not the work. Remember it, and look for the session that did something.
+      if (s.events.some((e) => e.type === 'say')) { if (cutOff(s)) return use(ref, s, idle); talk ??= use(ref, s, idle); continue; }
       if (s.events.some((e) => e.type === 'request')) { asked ??= use(ref, s); idle++; }
       // Someone is already at work here in another window: an automatic briefing would send two agents after one task.
       if (auto && !own.includes(ref) && isRunning(ref, env)) return {};
     } catch (e) { problems.push(`${readerFor(ref.app).label} session ${ref.id} could not be read (${plain(e.message)})`); }
   }
+  if (talk) return talk;
   if (asked) return asked;
-  problems.push(all.length ? 'the saved sessions for this folder have nothing in them that could be used' : 'no saved Claude Code or OpenCode session was found for this folder');
+  problems.push(all.length ? 'the saved sessions for this folder have nothing in them that could be used' : 'no saved Claude Code or OpenCode session was found that was started in this folder. If it was started somewhere else, give its ID or file with --session');
   return {};
 }
 
@@ -113,20 +120,24 @@ function chooseSession(cmd, o, project, env, problems, auto = null) {
 function create(cmd, o, project, env, choice) {
   const problems = [];
   if (!project.git) problems.push(`${project.why}, so branch, commits and uncommitted changes are unknown`);
-  const { session, others, skipped, own, idle } = choice ?? chooseSession(cmd, o, project, env, problems);
+  const { session, others, skipped, own, idle, talk } = choice ?? chooseSession(cmd, o, project, env, problems);
   const folder = path.join(project.root, DIR), file = path.join(folder, 'handoff.json');
   const now = Date.now();
   let old = null;
   try { old = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* none, or damaged */ }
   // Notes can't be rebuilt from a log, so a later handoff of the same session keeps them.
   const noted = old?.format === FORMAT && Array.isArray(old.statements) ? old.statements.filter((s) => s.note).map((s) => s.note) : [];
-  const kept = (old?.session?.id ?? null) === (session?.id ?? null) ? noted : [];
+  const prior = before(old, session), same = (old?.session?.id ?? null) === (session?.id ?? null);
+  // Notes of an earlier session stay when this one went on from its handoff.
+  const kept = same || prior ? noted : [];
   const left = noted.length - kept.length;
   const given = [['goal', o.goal], ['next', o.next], ...(o['dead-end'] ?? []).map((t) => ['dead', t]), ...(o.note ?? []).map((t) => ['note', t])].filter(([, t]) => t?.trim()).map(([kind, text]) => ({ kind, text: text.trim(), time: now }));
   const single = new Set(given.map((n) => n.kind).filter((k) => k === 'goal' || k === 'next'));
   const notes = [...kept.filter((n) => !single.has(n.kind) && !given.some((g) => g.text === n.text)), ...given];
-  const h = build({ project, session, notes, problems, live: cmd === 'save' && Boolean(own), now });
+  const h = build({ project, session, notes, problems, live: cmd === 'save' && Boolean(own), prior, now });
+  if (same && old?.briefed) h.briefed = old.briefed;
   for (const s of h.statements) if (s.note) s.note = { ...s.note, text: s.quote };
+  if (prior) { h.prior = prior.session; h.priorFiles = [...prior.files]; }
 
   try {
     fs.mkdirSync(folder, { recursive: true });
@@ -142,15 +153,29 @@ function create(cmd, o, project, env, choice) {
     writeFileSafe(path.join(folder, 'HANDOFF.md'), handoffText(h));
   } catch (e) { throw new UserError(`The handoff could not be written to ${folder}: ${e.message}`); }
 
-  return { h, file, folder, others, skipped, idle, left };
+  return { h, file, folder, others, skipped, idle, left, talk };
+}
+
+/** If this session went on from the handoff that is there now: that session, its requests and the files it worked on. */
+function before(old, session) {
+  if (old?.format !== FORMAT || !Array.isArray(old.statements) || !session) return null;
+  if (old.session?.id === session.id) return old.prior ? { session: old.prior, requests: old.statements.filter((s) => s.prior), files: new Set(old.priorFiles ?? []) } : null;
+  if (!old.session) return null;
+  const went = old.briefed?.includes(session.id) || session.events.some((e) => (e.type === 'command' ? /\blastleft(?:\.js)?["']?\s+(?:resume|check)\b/.test(e.command) : e.type === 'request' && /lastleft\S*\s+resume|# Briefing: carry on from where the last session stopped/.test(e.text)));
+  if (!went) return null;
+  const label = `From the session before (${old.session.label}, ${time(old.session.end)}): `;
+  const requests = old.statements.filter((s) => s.kind === 'request').map((s) => (s.prior ? s : { ...s, prior: true, text: label + s.text[0].toLowerCase() + s.text.slice(1) }));
+  return { session: old.session, requests: requests.length > 4 ? [requests[0], ...requests.slice(-3)] : requests, files: new Set([...(old.priorFiles ?? []), ...old.statements.filter((s) => s.kind === 'file' && s.path && /: edited /.test(s.text)).map((s) => s.path)]) };
 }
 
 function make(cmd, o, project, { env, out }) {
-  const { h, file, folder, others, skipped, idle, left } = create(cmd, o, project, env);
+  const { h, file, folder, others, skipped, idle, left, talk } = create(cmd, o, project, env);
   if (o.json) { out(JSON.stringify({ file, ...h }, null, 2)); return 0; }
   out(`Handoff written to ${path.join(folder, 'HANDOFF.md')} with ${plural(h.statements.length, 'statement')}.`);
   out(h.session ? `Session: ${h.session.label} ${h.session.id}, last active ${time(h.session.end)}${others ? ` (the latest of ${others + 1} for this folder; choose another with --session)` : ''}` : 'Session: none; made from the project alone.');
   if (idle) out(`${idle === 1 ? 'A newer session was' : `${idle} newer sessions were`} passed over, because the agent did nothing in ${idle === 1 ? 'it' : 'them'}.`);
+  if (talk) out('A newer session was passed over, because it only answered a question.');
+  if (!o.session) listOthers(project, env, h.session?.id, out);
   if (skipped) out('The session you are running this in was left out. Use "lastleft save" to hand that one over.');
   const brief = (kind, name) => { const s = h.statements.find((x) => x.kind === kind); if (s) out(`${name}: ${s.text}${s.quote && kind !== 'test' ? `: "${s.quote.replace(/\s+/g, ' ').slice(0, 140)}"` : ''}`); };
   brief('test', 'Tests'); brief('next', 'Next');
@@ -158,6 +183,18 @@ function make(cmd, o, project, { env, out }) {
   for (const p of h.problems) out(`Note: ${p}`);
   out('\nIn the next session, run: lastleft resume');
   return 0;
+}
+
+/** The other sessions of this folder, so that another one can be chosen. */
+function listOthers(project, env, used, out) {
+  const rest = findSessions({ project, env, problems: [] }).filter((r) => r.id !== used && !isCurrent(r, env)).slice(0, 3);
+  if (!rest.length) return;
+  out('Other sessions here (use one with --session <id>):');
+  for (const r of rest) {
+    let first = '';
+    try { first = readerFor(r.app).read(r).events.find((e) => e.type === 'request')?.text ?? ''; } catch { /* only its name, then */ }
+    out(`  ${r.id}  ${time(r.updated)}  ${readerFor(r.app).label}${first ? `: ${redact(first).replace(/\s+/g, ' ').slice(0, 60)}` : ''}`);
+  }
 }
 
 function load(project) {
@@ -192,7 +229,7 @@ function verify(cmd, o, project, { env, out, err }) {
   } else if (cmd === 'check') {
     out(checkText(h, results, process.stdout.isTTY && !env.NO_COLOR));
     for (const p of extra) out(`Note: ${p}`);
-  } else out(briefing(h, results, extra));
+  } else out(briefing(h, results, extra, { limit: o.full ? Infinity : HOOK_LIMIT }));
   return cmd === 'resume' ? 0 : code;
 }
 
@@ -232,6 +269,8 @@ async function hook({ env, out, err, input }) {
     const why = reasonToBrief({ ...choice, handoff, env: own });
     if (!why) return 0;
     const { h, left } = create('rescue', {}, project, own, choice);
+    // Remember who was told, so that the next handoff knows where the task came from.
+    writeFileSafe(path.join(project.root, DIR, 'handoff.json'), JSON.stringify({ ...h, briefed: [...(h.briefed ?? []), d.session_id] }, null, 1));
     const text = briefing(h, check(h, project), left ? [`${plural(left, 'note')} from an earlier session's handoff, now in ${DIR}/previous`] : [], { limit: HOOK_LIMIT - 500 });
     out(JSON.stringify({
       systemMessage: `lastleft: ${why} Its checked briefing was given to this session.`,

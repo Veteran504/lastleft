@@ -50,7 +50,7 @@ test('tests run in another folder are not credited to this project', async () =>
   const w = world(), s = claude(w).ask('go').bash('npm test').bash(`cd "${path.join(w.base, 'elsewhere')}" && npm test`);
   s.lines[1] = s.lines[1].replace(JSON.stringify(w.root), JSON.stringify(path.join(w.base, 'other')));
   s.save(); await w.run('rescue');
-  assert.match(w.handoff().statements.find((x) => x.kind === 'test').text, /No test run was found/); assert.match(w.markdown(), /in another folder/);
+  assert.match(w.handoff().statements.find((x) => x.kind === 'test').text, /No test command was recognised/); assert.match(w.markdown(), /in another folder/);
 });
 test('nothing is created next to a database that was not closed properly', { skip: !HAS_SQLITE }, async () => {
   const w = world(), s = await opencode(w, { wal: true }); s.ask('x');

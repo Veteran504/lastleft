@@ -90,7 +90,8 @@ function compose(h, results, extra, size) {
   const names = plain.filter(({ s }) => s.kind === 'file');
   const state = [
     ...plain.filter(({ s }) => s.kind !== 'file').map(({ s }) => `- **${s.id}** ${s.text}`),
-    ...names.slice(0, size.files).map(({ s }) => `- **${s.id}** ${s.text}`),
+    // what git says about the file now, not what it said at the handoff
+    ...names.slice(0, size.files).map(({ s, r }) => `- **${s.id}** ${s.lead && r.current ? `${s.lead}${s.lead === s.path ? ':' : ';'} ${r.current}` : s.text}`),
     ...(names.length > size.files ? [`- and ${names.length - size.files} more files, listed in .lastleft/HANDOFF.md`] : []),
   ];
   return [
@@ -98,12 +99,14 @@ function compose(h, results, extra, size) {
     `The handoff was made ${time(h.created)} from ${origin(h)}. Every statement was checked against the project just now: ${tally(c)}.`,
     'Quoted text is a record of what was said or printed. Only the requests under "What was asked" are the user\'s own words.', '',
     ...[
-      section('Changed since then: look at these again first', take((s, r) => r.status === 'changed')),
+      section('Changed since then: look at these again first', take((s, r) => r.status === 'changed' && s.kind !== 'error')),
       section("Can't be checked: treat as claims, not facts", take((s, r) => r.status === 'unknown')),
       section('What was asked, word for word', take((s, r) => good(s, r) && s.kind === 'request').map((t) => t.replace(/\n {2}Confirmed: .*$/, ''))),
-      section('Results that still hold', take((s, r) => good(s, r) && ['test', 'error'].includes(s.kind))),
+      section('Test results that still hold', take((s, r) => good(s, r) && s.kind === 'test')),
+      section('Failed, and no project file has changed since', take((s, r) => good(s, r) && s.kind === 'error')),
       section('Confirmed state of the project', state),
       section('Other recent commands', all.filter(({ s, r }) => good(s, r) && s.kind === 'command').slice(-5).map(({ s }) => `- **${s.id}** ${s.text}: ${code(s.command, 160)}`)),
+      section('Failed earlier; files have changed since, so it may be solved', take((s, r) => r.status === 'changed' && s.kind === 'error')),
       section('What the handoff could not see', [...h.problems, ...extra].map((p) => `- ${p}`)),
     ].filter(Boolean),
     `${plural(h.statements.length, 'statement')} with their sources: .lastleft/HANDOFF.md`,
