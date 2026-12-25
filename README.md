@@ -14,12 +14,13 @@ $ lastleft resume
 - S10 The last known test run passed 2026-12-24 06:37 (exit code 0): `npm test`
   Changed since: unslug.js, unslug.test.js, slug.js changed after it ran, so this result may no longer be true; run it again
 
+## What was asked, word for word
+...
+
 ## Can't be checked: treat as claims, not facts
 
 - S3 The agent's last stated next step:
   > Next I'll write unslug.test.js with a test that checks every dash becomes a space.
-
-## What was asked, word for word
 ...
 ```
 
@@ -74,7 +75,7 @@ lastleft check            # nothing is run
 lastleft check --rerun    # shows the recorded test command, then runs it again
 ```
 
-`--rerun` runs only the tests, in their folder. Whatever else was on that command line (`git push`, a script that edits files) is left out.
+`--rerun` runs only the tests, in their folder. Whatever else was on that command line (`git push`, a script that edits files) is left out. If it isn't certain that only tests would run (a loop, a subshell, a variable, a flag that rewrites snapshots), it says so and runs nothing.
 
 | Command | Does |
 |---|---|
@@ -100,7 +101,7 @@ lastleft check --rerun    # shows the recorded test command, then runs it again
 
 It doesn't guess. `npm test | tail` hides the exit code of the tests, so unless the output has a summary line the result is called unknown. The next step is a quote from the end of the agent's last message, not a summary.
 
-Much of what you decide isn't in a request. So the handoff also keeps your answers in the agent's question boxes, the question that a short "yes" or "the second one" replied to, a plan you agreed to, and, if the session was compacted (shortened by the app because it got too long), what the agent's own summary called open. A command that ran in the background gets its result from the app's later report.
+Much of what you decide isn't in a request. So the handoff also keeps your answers in the agent's question boxes, the question before a short "yes" or "the second one", a plan you agreed to, and, if the session was compacted (shortened by the app because it got too long), what the agent's own summary called open. A command that ran in the background gets its result from the app's later report.
 
 When the next session is cut off too, `rescue` carries the task on: if that session worked from a handoff, the requests and notes from the one before stay in the new handoff, marked as such.
 
@@ -132,7 +133,7 @@ The full path (stop, rescue, break a file, resume, finish in a fresh session) wa
 - Files that git ignores (`node_modules`, `.env`, build output) aren't watched, so a test result can be "confirmed" although one of those changed. Without git, `node_modules` and Python's cache folders aren't watched either.
 - A changed file is only a reason to look again. Saving a file without changing it after a test run also counts, because the log can't tell the difference. The other way round, a file copied in with an old date after the tests isn't noticed.
 - It lists up to 5 requests (always the first and the last), 4 rounds of answers, 60 files, 5 failed commands and 8 other commands, and says how many it left out. It looks for sessions that were started in the project's folder or below it; for one started elsewhere, use `--session`. Work done by subagents is seen through git, not through their logs.
-- `--rerun` can't take tests out of a loop or a subshell; it says so and runs nothing. Plans were tried with made-up sessions only.
+- Agreed plans were tried with made-up sessions only.
 - If you rewound a Claude Code conversation, requests from the abandoned part can still be listed.
 
 ## Similar tools

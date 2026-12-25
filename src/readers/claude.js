@@ -153,7 +153,7 @@ export function read(ref) {
     if (!d) { if (complete) bad++; else { cut = true; end = offset; } return; }
     const done = background(d), waiting = done && away.get(done.id);
     if (waiting) {
-      away.delete(done.id);
+      away.delete(done.id); waiting.away = true;
       Object.assign(waiting, { state: 'done', exit: done.exit, why: null, ended: Date.parse(d.timestamp) || waiting.ended, src: { app, file: ref.file, line: lineNo, offset, length: buf.length, sha: sha(buf) } });
     }
     if (!['user', 'assistant', 'system', 'attachment'].includes(d.type)) return;
@@ -181,7 +181,7 @@ export function read(ref) {
           open.set(b.id, { event: s.events.at(-1) });
         } else if (EDITS.has(b.name)) open.set(b.id, { edit: { file: i.file_path || i.notebook_path, text: editText(b.name, i) } });
         else if (b.name === 'TodoWrite' && Array.isArray(i.todos)) add({ type: 'todo', all: i.todos.map((x) => ({ text: plain(x?.content), done: x?.status === 'completed' })) }, d, buf, offset);
-        else if (b.name === 'AskUserQuestion') open.set(b.id, { asked: true });
+        else if (b.name === 'AskUserQuestion') open.set(b.id, { asked: Array.isArray(i.questions) ? i.questions : [] });
         else if (b.name === 'ExitPlanMode') { add({ type: 'plan', text: plain(i.plan), agreed: null }, d, buf, offset); open.set(b.id, { plan: s.events.at(-1) }); }
         else if (b.name === 'TaskCreate' && i.subject) open.set(b.id, { task: plain(i.subject) });
         else if (b.name === 'TaskUpdate' && i.taskId && i.status) add({ type: 'todo', id: String(i.taskId), done: i.status === 'completed' || i.status === 'deleted' }, d, buf, offset);
@@ -195,11 +195,11 @@ export function read(ref) {
       open.delete(b.tool_use_id);
       if (r.bashEditDiff) shellEdits(r.bashEditDiff, cwd, d, buf, offset);
       // Turned down, with a word on what to do instead: that is a request.
-      const said = b.is_error && /\bthe user said:\s*([\s\S]+)$/.exec(textOf(b.content))?.[1]?.trim();
+      const said = b.is_error && /^The user doesn't want to (?:proceed|take)[\s\S]*?\bthe user said:\s*([\s\S]+)$/.exec(textOf(b.content))?.[1]?.trim();
       if (said) add({ type: 'request', text: plain(said) }, d, buf, offset);
       if (!o) continue;
-      if (o.asked) { const pairs = b.is_error ? [] : answers(r, b.content).map(({ q, a }) => ({ q: plain(q), a: plain(a) })); if (pairs.length) add({ type: 'answer', pairs }, d, buf, offset); continue; }
-      if (o.plan) { o.plan.agreed = !b.is_error; if (!o.plan.text && typeof r.plan === 'string') o.plan.text = plain(r.plan); continue; }
+      if (o.asked) { const pairs = b.is_error ? [] : answers(r, b.content).map(({ q, a }) => ({ q: plain(q), a: plain(a), choices: o.asked.flatMap((x) => (Array.isArray(x?.options) ? x.options : [])).map((x) => String(x?.label ?? '')) })); if (pairs.length) add({ type: 'answer', pairs }, d, buf, offset); continue; }
+      if (o.plan) { o.plan.agreed = !b.is_error; if (typeof r.plan === 'string' && r.plan.trim()) o.plan.text = plain(r.plan); continue; }
       if (o.edit) { if (!b.is_error && o.edit.file) add({ type: 'edit', file: path.resolve(cwd, o.edit.file), text: o.edit.text, by: 'the agent' }, d, buf, offset); continue; }
       if (o.task) { const id = r.task?.id ?? /#(\d+)/.exec(textOf(b.content))?.[1]; add({ type: 'todo', id: String(id ?? o.task), text: o.task, done: false }, d, buf, offset); continue; }
       if (r.backgroundTaskId) away.set(b.tool_use_id, o.event);

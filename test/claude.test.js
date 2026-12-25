@@ -44,13 +44,13 @@ test('check: all well, then a changed file breaks the file and the test statemen
   assert.equal(c.get('test').status, 'changed');
   assert.match(c.get('test').evidence, /src\/sum\.js changed after it ran/);
 });
-test('resume: changed first, then what cannot be checked, then the rest', async () => {
+test('resume: changed first, then what was asked, then what cannot be checked, then the rest', async () => {
   const w = world(); story(w).save();
   await w.run('rescue');
   w.write('src/sum.js', 'broken\n');
   const r = await w.run('resume'), at = (t) => { const i = r.out.indexOf(t); assert.ok(i > 0, t); return i; };
   assert.equal(r.code, 0);
-  assert.ok(at('## Changed since') < at("## Can't be checked") && at("## Can't be checked") < at('## What was asked') && at('## What was asked') < at('## Confirmed state'));
+  assert.ok(at('## Changed since') < at('## What was asked') && at('## What was asked') < at("## Can't be checked") && at("## Can't be checked") < at('## Confirmed state'));
   assert.ok(r.out.includes('Grüße, 你好!'));
 });
 test('save: notes are kept by a later rescue of the same session, and old handoffs are kept', async () => {

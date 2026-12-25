@@ -6,7 +6,7 @@ import { inside, list, plain, plural, realOr } from './util.js';
 import { redact } from './redact.js';
 import { commitsBetween, diffSnapshots, gitState, hashFiles, snapshot, statusWord } from './git.js';
 import { linesPresent } from './build.js';
-import { display, testOutcome, testsOnly } from './commands.js';
+import { analyse, display, segments, testOutcome, testsOnly } from './commands.js';
 import { readerFor } from './readers/index.js';
 
 const ok = (evidence) => ({ status: 'confirmed', evidence });
@@ -92,6 +92,8 @@ const CHECKS = {
 };
 
 // --- running a recorded command again, only when asked ---
+/** Longer commands are cut where they are shown, so they are not run again. */
+export const SHOWN = 300;
 export function gitBash() {
   if (process.env.CLAUDE_CODE_GIT_BASH_PATH) return process.env.CLAUDE_CODE_GIT_BASH_PATH;
   const r = spawnSync('git', ['--exec-path'], { encoding: 'utf8', windowsHide: true });
@@ -105,13 +107,13 @@ export function shellFor(kind) {
   return bash ? { name: win ? 'Git Bash' : 'bash', file: bash, args: ['-c'] } : null;
 }
 export function rerun(statement, project, { timeout, say }) {
-  const c = statement.check, cwd = path.resolve(project.root, c.cwd);
+  const c = statement.check, start = path.resolve(project.root, c.cwd), isTest = analyse(c.command).isTest;
   if (c.partial) return unknown('part of the command is hidden because it looks like a password or key, so it was not run');
-  if (!inside(realOr(project.root), realOr(cwd)) || !fs.existsSync(cwd)) return unknown('it was run in a folder outside this project, so it was not run again');
   // A recorded line can also edit files, commit or push. Only its tests are run, or a command that was shown in full.
-  const only = statement.kind === 'test' ? testsOnly(c.command, c.shell) : null, command = only?.command ?? c.command;
-  if (statement.kind === 'test' && !only) return unknown('the tests are part of a longer script, so they were not run again; run them yourself');
-  if (statement.kind !== 'test' && (/<</.test(c.command) || display(c.command).length > 300)) return unknown('the command is longer than what is shown here, so it was not run again; read it in .lastleft/handoff.json and run it yourself');
+  const only = isTest ? testsOnly(c.command, c.shell, start) : null, command = only?.command ?? c.command, cwd = only?.dir ?? start;
+  if (isTest && !only) return unknown('it is not certain that only tests would run, so they were not run again; run them yourself');
+  if (!isTest && (segments(c.command).some((s) => s.doc) || display(c.command).length > SHOWN)) return unknown('the command is longer than what is shown here, so it was not run again; read it in .lastleft/handoff.json and run it yourself');
+  if (!fs.existsSync(cwd) || !inside(realOr(project.root), realOr(cwd))) return unknown('it was run in a folder that is gone or outside this project, so it was not run again');
   const sh = shellFor(c.shell);
   if (!sh) return unknown('Git Bash was not found, so it was not run again');
   say(`Running in ${sh.name}, in ${cwd}:\n\n${command.split('\n').map((l) => `    ${l}`).join('\n')}\n${only?.rest ? '\nThe rest of the recorded line is left out.\n' : ''}`);
@@ -120,7 +122,7 @@ export function rerun(statement, project, { timeout, say }) {
   const r = spawnSync(sh.file, [...sh.args, command], { cwd, env, encoding: 'utf8', timeout: timeout * 1000, maxBuffer: 1 << 28, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   if (r.error) return unknown(r.error.code === 'ETIMEDOUT' ? `run again now, but stopped after ${timeout} seconds` : `it could not be started: ${plain(r.error.message)}`);
   const output = redact(plain(`${r.stdout}\n${r.stderr}`));
-  const got = statement.kind === 'test' ? testOutcome({ command, state: 'done', exit: r.status, output }) : { outcome: r.status === 0 ? 'passed' : 'failed', why: `exit code ${r.status}` };
+  const got = isTest ? testOutcome({ command, state: 'done', exit: r.status, output }) : { outcome: r.status === 0 ? 'passed' : 'failed', why: `exit code ${r.status}` };
   const tail = output.split('\n').filter((l) => l.trim()).slice(-8).join('\n').slice(-700);
   if (got.outcome === 'unknown') return { ...unknown(`run again now, but the result is unclear: ${got.why}`), output: tail, ran: true };
   const same = got.outcome === c.outcome;

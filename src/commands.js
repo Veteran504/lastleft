@@ -1,41 +1,42 @@
 /** What a recorded command line was, and what its recorded result does and doesn't prove. */
 import path from 'node:path';
 
-/** Splits a command line into [{text, sep}] where sep is the operator after it. Understands quotes and heredocs. */
+/** Splits a command line into [{text, sep, doc}]: sep is the operator after it, doc says that a heredoc (its text left out) fed it. */
 export function segments(cmd) {
-  const src = dropHeredocs(cmd);
-  const out = [];
-  let cur = '', quote = null;
-  const push = (sep) => { if (cur.trim() || sep !== '\n') out.push({ text: cur.trim(), sep }); cur = ''; };
+  const src = String(cmd), out = [];
+  let cur = '', quote = null, waiting = [], doc = false;
+  const push = (sep) => { if (cur.trim() || sep !== '\n') out.push({ text: cur.trim(), sep, ...(doc && { doc }) }); cur = ''; doc = false; };
   for (let i = 0; i < src.length; i++) {
     const c = src[i], two = src.slice(i, i + 2);
     if (quote) { cur += c; if (c === '\\' && quote === '"') cur += src[++i] ?? ''; else if (c === quote) quote = null; continue; }
     if (c === '"' || c === "'") { quote = c; cur += c; continue; }
     if (c === '\\' && src[i + 1] === '\n') { i++; cur += ' '; continue; }
+    // An escaped quote or operator is a plain character: cd it\'s
+    if (c === '\\' && /['"|;&<># ]/.test(src[i + 1] ?? '')) { cur += two; i++; continue; }
+    if (src.startsWith('<<<', i)) { cur += '<<<'; i += 2; continue; }
+    if (two === '<<') {
+      const m = /^<<-?[ \t]*(?:(['"])(.+?)\1|\\?([A-Za-z_][\w.-]*))/.exec(src.slice(i, i + 200));
+      if (m && !/\(\([^)]*$/.test(cur)) { waiting.push(m[2] ?? m[3]); doc = true; cur += m[0]; i += m[0].length - 1; continue; }
+    }
+    if (c === '\n' && waiting.length) {
+      // Skip the text of the heredocs that began on this line.
+      for (const end of waiting) { let from = i + 1; for (;;) { const nl = src.indexOf('\n', from), line = src.slice(from, nl < 0 ? src.length : nl); i = nl < 0 ? src.length : nl; if (line.trim() === end || nl < 0) break; from = nl + 1; } }
+      waiting = []; push('\n'); continue;
+    }
     if (two === '&&' || two === '||') { push(two); i++; continue; }
     if (two === '|&') { push('|'); i++; continue; }
     if (c === '|' || c === ';' || c === '\n') { push(c); continue; }
     if (c === '&' && src[i - 1] !== '>' && src[i + 1] !== '>') { push('&'); continue; }
-    if (c === '#' && (i === 0 || /\s/.test(src[i - 1]))) { while (i < src.length && src[i] !== '\n') i++; push('\n'); continue; }
+    if (c === '#' && (i === 0 || /\s/.test(src[i - 1]))) { while (i < src.length && src[i] !== '\n') i++; i--; continue; }
     cur += c;
   }
   push('');
   return out.filter((s) => s.text);
 }
 
-function dropHeredocs(cmd) {
-  const lines = cmd.split('\n'), out = [];
-  for (let i = 0; i < lines.length; i++) {
-    out.push(lines[i]);
-    const m = /<<-?\s*(['"]?)([A-Za-z_]\w*)\1/.exec(lines[i]);
-    if (m) while (++i < lines.length && lines[i].trim() !== m[2]);
-  }
-  return out.join('\n');
-}
-
 const TESTS = [
   /^(?:npm|pnpm|yarn|bun)(?:\s+--?[\w-]+(?:[= ]\S+)?)*\s+(?:run\s+|run-script\s+)?(?:t|tst|test)(?:[:\w.-]*)(?=\s|$)/,
-  /^(?:node|tsx|bun|deno)\s(?:.*\s)?--test\b/, /^deno\s+test\b/,
+  /^(?:node|tsx|bun|deno)(?:\s+-\S+(?:\s+(?!-)\S+)?)*?\s+--test(?=\s|=|$)/, /^deno\s+test\b/,
   /^(?:vitest|jest|mocha|ava|tap|jasmine|karma|pytest|py\.test|tox|nox|rspec|phpunit|ctest|nosetests)(?=\s|$)/,
   /^(?:npm|pnpm|yarn|bun)\s+(?:workspace\s+\S+|--filter[= ]\S+|-w\s+\S+)\s+(?:run\s+)?test[:\w.-]*(?=\s|$)/, /^(?:turbo|nx|lerna|moon)\s+(?:run\s+)?(?:-\S+\s+)*(?:\S+:)?test\b/, /^nx\s+run-many\b.*\btest\b/,
   /^(?:python[\d.]*|py)\s+(?:\S*[\\/])?manage\.py\s+test\b/, /^(?:rails|bin\/rails|artisan|hardhat|forge|truffle|ember|ng)\s+test\b/, /^(?:\.[\\/])?(?:[\w.-]+[\\/])*(?:run[_-]?)?tests?(?:[_-]\w+)?\.(?:sh|bat|cmd|ps1)\b/, /^make\s+(?:\S+\s+)*(?:check|tests)\b/,
@@ -142,36 +143,70 @@ export const isProbe = (cmd) => {
   });
 };
 
-const CD = /^(?:cd|pushd|Set-Location)(?=\s)/, join = (segs) => segs.map((s, i) => `${s.text}${i === segs.length - 1 ? '' : /[;\n]/.test(s.sep) || !s.sep ? '; ' : ` ${s.sep} `}`).join('');
-const tidy = (t) => t.replace(/<<-?\s*(['"]?)[A-Za-z_]\w*\1/g, '<<...');
-/** A command line as a reader wants to see it: without the leading `cd` (the folder is named anyway) and the text of heredocs. */
-export function display(cmd) {
-  const segs = segments(cmd), first = segs.findIndex((s) => !CD.test(s.text));
-  return first < 0 ? cmd.trim() : join(segs.slice(first).map((s) => ({ ...s, text: tidy(s.text) })));
+/** The folder a segment changes to, if it says so plainly: no variables, no `~`, no `cd -`. */
+function target(text) {
+  const m = /^(?:cd|pushd|Set-Location)\s+(?:"([^"]+)"|'([^']+)'|((?:\\.|[^\s"'\\]|\\)+))$/.exec(text), to = m && (m[1] ?? m[2] ?? m[3].replace(/\\(['" &;()])/g, '$1'));
+  return to && !/[$`~*]|^-/.test(to) ? to : null;
 }
-const ENTER = /^(?:cd|pushd|Set-Location|export|set|source|\.|\$env:\w+)(?=[\s=])|^\w+=(?:"[^"]*"|'[^']*'|\S*)$/;
-/** Only the test runs of a command line, with what they need: the folder and the settings. The rest of the line may have edited, committed or pushed.
- *  null when the tests are inside a loop, a subshell or the like and can't be taken out. */
-export function testsOnly(cmd, shell) {
-  const all = segments(cmd), last = all.findLastIndex((s) => isTestSegment(s.text));
-  if (last < 0) return null;
-  const keep = all.slice(0, last + 1).map((s, i) => ({ ...s, test: isTestSegment(s.text), fed: i > 0 && all[i - 1].sep === '|' })).filter((s) => s.test || (ENTER.test(s.text) && s.sep !== '|' && s.sep !== '||'));
-  const odd = (t) => /^(?:[({!]|(?:do|then|else|elif|if|while|until|for|case|function)\b)|<<|[)}]$/.test(t) && !/\([^()]*\)$/.test(t);
-  if (keep.some((s) => s.test && (s.fed || odd(s.text)))) return null;
-  const clean = (t) => t.replace(/\s+\d?>&\d(?=\s|$)/g, '').trim(), tests = keep.filter((s) => s.test).map((s) => clean(s.text));
-  // Windows PowerShell has no &&.
-  return { command: keep.map((s) => clean(s.text)).join(shell === 'powershell' ? '; ' : ' && '), tests: tests.join(' && '), rest: core(all).some((s) => !isTestSegment(s.text)) };
+const calm = (t) => t.replace(/\s+2>&1(?=\s|$)/g, '');
+const join = (segs) => segs.map((s, i) => `${calm(s.doc ? s.text.replace(/<<-?[ \t]*(?:(['"]).+?\1|\\?[A-Za-z_][\w.-]*)/g, '<<...') : s.text)}${i === segs.length - 1 ? '' : /^[;\n]?$/.test(s.sep) ? '; ' : ` ${s.sep} `}`).join('');
+/** A command line as a reader wants to see it: without a leading plain `cd folder` (the folder is named anyway) and the text of heredocs. */
+export function display(cmd) {
+  const segs = segments(cmd), first = segs.findIndex((s) => !(target(s.text) && /^(?:&&|;|\n)$/.test(s.sep)));
+  return first < 0 || !segs.length ? cmd.trim() : join(segs.slice(first));
+}
+/** The tests of a line, each once. */
+export const testsIn = (cmd) => [...new Set(segments(cmd).filter((s) => isTestSegment(s.text)).map((s) => calm(s.text)))].join('; ');
+/** What a line with tests in it did besides them, or null. */
+export function besides(cmd) {
+  const segs = segments(cmd), keep = new Set(core(segs).filter((s) => !isTestSegment(s.text)).map((s) => s.i)), rest = segs.filter((s, i) => keep.has(i) || (/^(?:echo|printf)\s.*[^\d&]>/.test(s.text) && !/>\s*(?:\/dev\/null|&\d)\s*$/.test(s.text)));
+  return rest.length ? join(rest.map((s) => ({ ...s, sep: ';' }))) : null;
 }
 
-/** Paths that a command line deletes or moves away: {file, late}, late if that came after its tests. Wildcards and variables are left out. */
+/** The text without what stands in single quotes, and without what stands in any quotes. */
+const unquoted = (t) => { const a = t.replace(/'[^']*'/g, "''"); return [a, a.replace(/"(?:\\.|[^"\\])*"/g, '""')]; };
+const WRITES = /\s(?:-u|--?update\S*|--snapshot-update|--test-update-snapshots|--(?:accept|bless|record|fix|write|force-regen|overwrite))(?=[\s=]|$)/i;
+const DOES = /^(?:.*[:_-])?(?:deploy|publish|release|push|upload|migrat\w*|seed|drop|reset|install|destroy|apply|delete|start|serve)(?:[:_-].*)?$/i;
+/** Only the test runs of a command line, to be run again: {command, dir, rest}. `dir` is the folder, `rest` says that something was left out.
+ *  null unless it is certain that nothing else would run: no loops, no subshells, no variables, no scripts. */
+export function testsOnly(cmd, shell, cwd = '.') {
+  const ps = shell === 'powershell', all = segments(cmd), last = all.findLastIndex((s) => isTestSegment(s.text));
+  if (last < 0) return null;
+  let dir = path.resolve(cwd), at = null;
+  const kept = [];
+  for (const [i, s] of all.slice(0, last + 1).entries()) {
+    // Redirections go: what the tests print is wanted here, not in a file.
+    const t = s.text.replace(/\s+(?:\d|&|\*)?>&\d(?=\s|$)|\s+(?:\d|&|\*)?>>?\s*(?:"[^"]*"|'[^']*'|[^\s"']+)(?=\s|$)/g, '').trim(), test = isTestSegment(t), [half, none] = unquoted(t), before = all[i - 1]?.sep;
+    if (/^(?:[({!]|(?:do|done|then|else|elif|fi|if|while|until|for|foreach|case|esac|function|select|try|switch|popd|eval|trap|alias|unset|sudo|doas|runas)\b)/i.test(none) || /^[\w-]+\s*\(\)/.test(none)) return null;
+    if (/^(?:cd|pushd|Set-Location)(?=\s|$)/.test(t)) { const to = target(t); if (!to || before === '||' || before === '|') return null; dir = path.resolve(dir, fromBash(to)); continue; }
+    if (test) {
+      if (s.doc || before === '|' || before === '||' || /[$`]|[<>]\(/.test(half) || /[(){}<>]/.test(none) || WRITES.test(` ${none}`)) return null;
+      if (none.split(/\s+/).slice(1).some((w) => !/^-|[/\\.=]/.test(w) && DOES.test(w)) || /^\s*\w*(?:UPDATE|SNAPSHOT|RECORD|BLESS|OVERWRITE)\w*=/i.test(none)) return null;
+      if (at !== null && at !== dir) return null;
+      at = dir; kept.push(t);
+      continue;
+    }
+    if (/^(?:source|\.)\s/.test(t)) { if (!/(?:^|[\\/\s"'])(?:activate(?:\.\w+)?|\.env[\w.]*)["']?$/i.test(t) || /[$`(]/.test(half)) return null; kept.push(t); continue; }
+    const sets = ps ? /^\$env:\w+\s*=\s*(?:"[^"$`]*"|'[^']*'|[\w./:-]+)$/.test(t) : /^(?:export\s+)?(?:\w+=(?:"[^"$`]*"|'[^']*'|[^\s"'$`()<>]*)\s*)+$/.test(t);
+    if (sets) { if (/UPDATE|SNAPSHOT|RECORD|BLESS|OVERWRITE/i.test(t)) return null; kept.push(t); }
+  }
+  // A PowerShell line ends with the result of its last part only.
+  if (ps && kept.filter((t) => isTestSegment(t)).length > 1) return null;
+  return { command: kept.map((t, i) => (i === kept.length - 1 ? t : `${t}${!ps && isTestSegment(t) ? ' && ' : '; '}`)).join(''), dir: at, rest: Boolean(besides(cmd)) };
+}
+
+/** Paths that a command line took away, if its exit code proves it: {file, late, moved}, late if that came after its tests. Wildcards and variables are left out. */
 export function removes(cmd, cwd) {
   const out = [], segs = segments(cmd), tests = segs.findLastIndex((s) => isTestSegment(s.text));
+  if (!provesSuccess(cmd)) return out;
+  let dir = cwd;
   for (const [i, s] of segs.entries()) {
+    if (/^(?:cd|pushd|Set-Location)(?=\s|$)/.test(s.text)) { const to = target(s.text); if (!to) return out; dir = path.resolve(dir, fromBash(to)); continue; }
     const m = /^(?:(?:sudo|command)\s+)?(rm|rmdir|unlink|del|erase|rd|ri|Remove-Item|mv|move|mi|ren|Move-Item|git\s+rm|git\s+mv)\s+(.+)$/s.exec(strip(s.text));
-    if (!m) continue;
-    const words = [...m[2].matchAll(/"([^"]*)"|'([^']*)'|((?:\\.|[^\s"'\\]|\\)+)/g)].map((w) => w[1] ?? w[2] ?? w[3]).filter((w) => w && !/^-|[*?$`%[\]{}<>]/.test(w));
-    if (/mv|move|mi$|ren/i.test(m[1])) words.pop();
-    for (const w of words) out.push({ file: path.resolve(cwd, fromBash(w)), late: tests >= 0 && i > tests });
+    if (!m || /\s--(?:cached|dry-run)(?=\s|$)|^git\s.*\s-n(?=\s|$)/.test(` ${m[0]}`)) continue;
+    const words = [...m[2].matchAll(/"([^"]*)"|'([^']*)'|((?:\\.|[^\s"'\\]|\\)+)/g)].map((w) => w[1] ?? w[2] ?? w[3]).filter((w) => w && !/^-|[*?$`%[\]{}<>]/.test(w)), moved = /mv|move|mi$|ren/i.test(m[1]) && !/remove/i.test(m[1]);
+    if (moved) words.pop();
+    for (const w of words) out.push({ file: path.resolve(dir, fromBash(w)), late: tests >= 0 && i > tests, moved });
   }
   return out;
 }
@@ -180,12 +215,7 @@ const fromBash = (p) => (process.platform === 'win32' ? p.replace(/^\/([a-z])(?=
 /** The folder a command line really worked in: a plain leading `cd folder` counts. */
 export function workFolder(cmd, cwd) {
   let dir = cwd;
-  for (const s of segments(cmd)) {
-    const m = /^(?:cd|pushd|Set-Location)\s+(?:"([^"]+)"|'([^']+)'|([^\s"']+))$/.exec(s.text), to = m && (m[1] ?? m[2] ?? m[3]);
-    if (!to) break;
-    if (/[$`~*]|^-/.test(to)) return dir;
-    dir = path.resolve(dir, fromBash(to));
-  }
+  for (const s of segments(cmd)) { const to = target(s.text); if (!to) break; dir = path.resolve(dir, fromBash(to)); }
   return dir;
 }
 

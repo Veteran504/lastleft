@@ -254,7 +254,7 @@ function verify(cmd, o, project, { env, out, err }) {
   const c = counts(results), code = c.changed ? 1 : 0;
   if (o.json) {
     const by = new Map(results.map((r) => [r.id, r]));
-    out(JSON.stringify({ created: h.created, session: h.session, counts: c, statements: h.statements.map(({ id, kind, text, quote, reply, command, source }) => ({ id, kind, text, quote, reply, command, source: source.text, ...by.get(id) })), problems: [...h.problems, ...extra] }, null, 2));
+    out(JSON.stringify({ created: h.created, session: h.session, counts: c, statements: h.statements.map(({ id, kind, text, quote, reply, command, also, source }) => ({ id, kind, text, quote, reply, command, also, source: source.text, ...by.get(id) })), problems: [...h.problems, ...extra] }, null, 2));
   } else if (cmd === 'check') {
     out(checkText(h, results, process.stdout.isTTY && !env.NO_COLOR));
     for (const p of extra) out(`Note: ${p}`);

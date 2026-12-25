@@ -126,12 +126,12 @@ export function read(ref) {
       if (kind === 'synthetic' && d.metadata?.source === 'shell' && away.has(d.metadata.shellID)) {
         const e = away.get(d.metadata.shellID), out = String(d.text ?? '').replace(/\s*<\/background-result>\s*$/, ''), n = Number(d.metadata.outputLength) || 0;
         away.delete(d.metadata.shellID);
-        if (typeof d.metadata.exit === 'number') Object.assign(e, { state: 'done', exit: d.metadata.exit, why: null, ended: at || e.ended, output: plain(n ? out.slice(-n) : '').slice(-TAIL), src: mSrc });
+        if (typeof d.metadata.exit === 'number') Object.assign(e, { state: 'done', away: true, exit: d.metadata.exit, why: null, ended: at || e.ended, output: plain(n ? out.slice(-n) : '').slice(-TAIL), src: mSrc });
         continue;
       }
       if (kind === 'idle' && d.error) { s.last = 'stop'; s.events.push({ type: 'stop', text: plain(d.error.message || d.error.type), limit: d.error.status === 429 || /limit/i.test(d.error.type || ''), time: at, src: mSrc }); continue; }
       if (kind !== 'assistant') continue;
-      if (!v2 && d.summary === true) { const x = mine.find((m) => m.p?.type === 'text' && m.p.text?.trim()); if (x) s.events.push({ type: 'summary', text: plain(x.p.text).trim(), time: at, src: pSrc(x.row) }); continue; }
+      if (!v2 && d.summary === true) { const x = mine.find((m) => m.p?.type === 'text' && typeof m.p.text === 'string' && m.p.text.trim()); if (x) s.events.push({ type: 'summary', text: plain(x.p.text).trim(), time: at, src: pSrc(x.row) }); continue; }
       for (const { row, p } of mine) {
         if (!p) continue;
         const time = p.time?.completed || p.state?.time?.end || Number(row.time_updated) || at;
@@ -171,7 +171,7 @@ function tool(s, p, time, src, ref, away) {
   }
   if (!ok) return;
   if (name === 'question' && Array.isArray(i.questions) && Array.isArray(meta.answers)) {
-    const pairs = i.questions.map((q, n) => ({ q: plain(q?.question), a: plain([].concat(meta.answers[n] ?? []).join(', ')) })).filter((x) => x.a);
+    const pairs = i.questions.map((q, n) => ({ q: plain(q?.question), a: plain([].concat(meta.answers[n] ?? []).join(', ')), choices: (Array.isArray(q?.options) ? q.options : []).map((x) => String(x?.label ?? '')) })).filter((x) => x.a);
     if (pairs.length) s.events.push({ type: 'answer', pairs, time, src });
     return;
   }
