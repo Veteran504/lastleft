@@ -126,7 +126,7 @@ export function read(ref) {
         if (!p) continue;
         const time = p.time?.completed || p.state?.time?.end || Number(row.time_updated) || at;
         if (p.type === 'text' && typeof p.text === 'string' && p.text.trim()) s.events.push({ type: 'say', text: plain(p.text), time, src: pSrc(row) });
-        if (p.type === 'text' && p.text) s.last = 'say'; else if (p.type === 'tool') s.last = 'tool';
+        if (p.type === 'text' && p.text) s.last = 'say'; else if (p.type === 'tool') { s.last = 'tool'; s.tools = (s.tools ?? 0) + 1; }
         if (p.type === 'tool') { try { tool(s, p, time, pSrc(row), ref); } catch (e) { if (!(e instanceof TypeError)) throw e; odd++; } }
         if (time) s.end = Math.max(s.end ?? 0, time);
       }
@@ -176,6 +176,7 @@ function tool(s, p, time, src, ref) {
   } else if (name === 'todowrite' && Array.isArray(i.todos)) s.events.push({ type: 'todo', all: i.todos.map((x) => ({ text: plain(x?.content), done: ['completed', 'cancelled'].includes(x?.status) })), time, src });
 }
 
+export const title = (ref) => read(ref).events.find((e) => e.type === 'request')?.text ?? null;
 export function recheck(src) {
   if (!sqlite || !fs.existsSync(src.file)) return 'missing';
   try { return using(src.file, (db) => { const r = db.rows(src.table, src.key)?.[0]; return !r ? 'missing' : stamp(r) === src.sha ? 'same' : 'different'; }); } catch { return 'missing'; }

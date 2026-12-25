@@ -4,6 +4,7 @@
  *  read(ref)                      {events, start, end, problems, mark, ...}
  *  recheck(src)                   is a record still there: same | different | missing
  *  since(mark)                    {requests, activity} recorded after the handoff, or null
+ *  title(ref)                     its first request, quickly
  *  where(src)                     a readable name for a source
  */
 import fs from 'node:fs';

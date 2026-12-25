@@ -152,7 +152,7 @@ export function read(ref) {
     if (d.type === 'assistant') {
       if (d.isApiErrorMessage) { s.last = 'stop'; add({ type: 'stop', text: plain(textOf(d.message.content)), limit: d.error === 'rate_limit' }, d, buf, offset); return; }
       for (const b of content) {
-        if (b?.type === 'text' && b.text?.trim()) s.last = 'say'; else if (b?.type === 'tool_use') s.last = 'tool';
+        if (b?.type === 'text' && b.text?.trim()) s.last = 'say'; else if (b?.type === 'tool_use') { s.last = 'tool'; s.tools = (s.tools ?? 0) + 1; }
         if (b?.type === 'text' && b.text?.trim()) add({ type: 'say', text: plain(b.text) }, d, buf, offset);
         if (b?.type !== 'tool_use') continue;
         const i = b.input && typeof b.input === 'object' ? b.input : {};
@@ -211,6 +211,12 @@ function editText(name, i) {
   return typeof t === 'string' ? t : null;
 }
 
+/** The first words of a session, without reading all of it. */
+export function title(ref) {
+  let first = null;
+  eachLine(ref.file, (buf) => { if (buf.includes('"user"')) { const d = parse(buf); try { first = d && requestText(d); } catch { /* odd record */ } } return first ? false : undefined; }, 0, 1 << 16);
+  return first;
+}
 /** Is the record a statement came from still there and unchanged? same | different | missing */
 export function recheck(src) {
   let fd;

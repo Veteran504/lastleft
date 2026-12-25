@@ -6,6 +6,7 @@ import { changeSettings, cutOff, HOOK_LIMIT, isRunning, reasonToBrief, settingsF
 import { DIR, excludeFromGit, isIgnored, openProject } from './git.js';
 import { findSessions, isCurrent, openSession, prepare, readerFor } from './readers/index.js';
 import { build, FORMAT } from './build.js';
+import { bare, segments } from './commands.js';
 import { check, rerun } from './check.js';
 import { redact } from './redact.js';
 import { briefing, checkText, counts, handoffText } from './render.js';
@@ -97,12 +98,12 @@ function chooseSession(cmd, o, project, env, problems, auto = null) {
   const use = (ref, s, idle = 0) => ({ ref, session: s, others: all.length - 1, own: own.includes(ref), skipped: cmd === 'rescue' && own.length > 0 && !own.includes(ref), idle });
   // Trying again after a limit leaves newer sessions in which nothing happened. The work is in an older one.
   let asked = null, idle = 0, talk = null;
-  const did = (s) => s.events.some((e) => e.type === 'edit' || e.type === 'command');
+  const did = (s) => s.events.some((e) => e.type === 'edit' || e.type === 'command') || (s.tools ?? 0) > 2;
   for (const ref of order.slice(0, 10)) {
     try {
       const s = readerFor(ref.app).read(ref);
       if (cmd === 'save' && own.includes(ref)) return use(ref, s, idle);
-      if (did(s)) { if (talk && talk.ref.updated - ref.updated > 3 * 864e5) return talk; return { ...use(ref, s, idle), talk: talk?.ref }; }
+      if (did(s)) { if (talk && talk.ref.updated - ref.updated > 3 * 864e5) return talk; if (talk) problems.push(`a newer session (${readerFor(talk.ref.app).label} ${talk.ref.id}) was passed over, because it seems to have only answered a question`); return { ...use(ref, s, idle), talk: talk?.ref }; }
       // A question that was answered is not the work. Remember it, and look for the session that did something.
       if (s.events.some((e) => e.type === 'say')) { if (cutOff(s)) return use(ref, s, idle); talk ??= use(ref, s, idle); continue; }
       if (s.events.some((e) => e.type === 'request')) { asked ??= use(ref, s); idle++; }
@@ -123,21 +124,21 @@ function create(cmd, o, project, env, choice) {
   const { session, others, skipped, own, idle, talk } = choice ?? chooseSession(cmd, o, project, env, problems);
   const folder = path.join(project.root, DIR), file = path.join(folder, 'handoff.json');
   const now = Date.now();
-  let old = null;
-  try { old = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { /* none, or damaged */ }
+  const old = readSound(file);
   // Notes can't be rebuilt from a log, so a later handoff of the same session keeps them.
   const noted = old?.format === FORMAT && Array.isArray(old.statements) ? old.statements.filter((s) => s.note).map((s) => s.note) : [];
-  const prior = before(old, session), same = (old?.session?.id ?? null) === (session?.id ?? null);
+  const prior = before(folder, old, session), same = (old?.session?.id ?? null) === (session?.id ?? null);
   // Notes of an earlier session stay when this one went on from its handoff.
-  const kept = same || prior ? noted : [];
-  const left = noted.length - kept.length;
+  const spoke = session?.events.some((e) => e.type === 'say');
+  const kept = same ? noted : prior ? (prior.notes ?? []).filter((n) => !(n.kind === 'next' && spoke)).map((n) => ({ ...n, prior: true })) : [];
+  const left = same || prior ? 0 : noted.length;
   const given = [['goal', o.goal], ['next', o.next], ...(o['dead-end'] ?? []).map((t) => ['dead', t]), ...(o.note ?? []).map((t) => ['note', t])].filter(([, t]) => t?.trim()).map(([kind, text]) => ({ kind, text: text.trim(), time: now }));
   const single = new Set(given.map((n) => n.kind).filter((k) => k === 'goal' || k === 'next'));
   const notes = [...kept.filter((n) => !single.has(n.kind) && !given.some((g) => g.text === n.text)), ...given];
   const h = build({ project, session, notes, problems, live: cmd === 'save' && Boolean(own), prior, now });
   if (same && old?.briefed) h.briefed = old.briefed;
   for (const s of h.statements) if (s.note) s.note = { ...s.note, text: s.quote };
-  if (prior) { h.prior = prior.session; h.priorFiles = [...prior.files]; }
+  if (prior) { h.prior = prior.session; h.priorRead = prior.read; h.priorFiles = [...prior.files]; }
 
   try {
     fs.mkdirSync(folder, { recursive: true });
@@ -156,18 +157,33 @@ function create(cmd, o, project, env, choice) {
   return { h, file, folder, others, skipped, idle, left, talk };
 }
 
-/** If this session went on from the handoff that is there now: that session, its requests and the files it worked on. */
-function before(old, session) {
-  if (old?.format !== FORMAT || !Array.isArray(old.statements) || !session) return null;
-  if (old.session?.id === session.id) return old.prior ? { session: old.prior, requests: old.statements.filter((s) => s.prior), files: new Set(old.priorFiles ?? []) } : null;
-  if (!old.session) return null;
-  const went = old.briefed?.includes(session.id) || session.events.some((e) => (e.type === 'command' ? /\blastleft(?:\.js)?["']?\s+(?:resume|check)\b/.test(e.command) : e.type === 'request' && /lastleft\S*\s+resume|# Briefing: carry on from where the last session stopped/.test(e.text)));
-  if (!went) return null;
-  const label = `From the session before (${old.session.label}, ${time(old.session.end)}): `;
-  const requests = old.statements.filter((s) => s.kind === 'request').map((s) => (s.prior ? s : { ...s, prior: true, text: label + s.text[0].toLowerCase() + s.text.slice(1) }));
-  return { session: old.session, requests: requests.length > 4 ? [requests[0], ...requests.slice(-3)] : requests, files: new Set([...(old.priorFiles ?? []), ...old.statements.filter((s) => s.kind === 'file' && s.path && /: edited /.test(s.text)).map((s) => s.path)]) };
-}
+const isSound = (h) => h?.tool === 'lastleft' && h.format === FORMAT && h.project && Array.isArray(h.statements) && Array.isArray(h.problems) && h.statements.every((s) => s && typeof s.id === 'string' && typeof s.text === 'string' && s.check && s.source);
+/** A handoff file, or null when there is none or it is damaged. */
+function readSound(file) { try { const h = JSON.parse(fs.readFileSync(file, 'utf8')); return isSound(h) ? h : null; } catch { return null; } }
 
+const RESUME = /^(?:node(?:\.exe)?\s+)?["']?(?:\S*[\\/])?lastleft(?:\.js)?["']?\s+(?:resume|check)(?=\s|$)/, CARRY = /^\W*(?:please\s+)?(?:carry on|continue|go on|go ahead|resume|keep going|proceed|finish|weiter|mach weiter|contin\w+|sigue|riprendi)\b/i;
+/** The handoff this session went on from, if it did: that session, its requests, notes and files. */
+function before(folder, now, session) {
+  if (!session) return null;
+  if (now?.session?.id === session.id) return now.prior ? { session: now.prior, read: now.priorRead, requests: now.statements.filter((s) => s.prior), notes: [], files: new Set(Array.isArray(now.priorFiles) ? now.priorFiles : []) } : null;
+  // When did it read a handoff? Only the one that was there at that moment counts.
+  const read = session.events.find((e) => (e.type === 'command' ? segments(e.command).some((g) => RESUME.test(bare(g.text))) : e.type === 'request' && (/^\W*(?:please\s+)?run\s+\W*(?:npx\s+(?:-\S+\s+)*)?\S*lastleft\S*\s+resume/i.test(e.text) || e.text.includes('# Briefing: carry on from where the last session stopped'))));
+  let all = [];
+  try { all = fs.readdirSync(path.join(folder, 'previous')).filter((f) => f.endsWith('.json')).map((f) => readSound(path.join(folder, 'previous', f))); } catch { /* none yet */ }
+  all = [now, ...all].filter((h) => h?.session && h.session.id !== session.id).sort((a, b) => b.created - a.created);
+  let old = read && all.find((h) => h.created <= (read.time ?? 0) + 1000);
+  if (!old) {
+    // Told by the hook, whether it wanted to or not: it counts only if the session took the work up.
+    old = all.find((h) => Array.isArray(h.briefed) && h.briefed.includes(session.id));
+    const first = session.events.find((e) => e.type === 'request')?.text ?? '', theirs = new Set(old?.statements.filter((s) => s.kind === 'file').map((s) => s.path));
+    if (old && !CARRY.test(first) && !session.events.some((e) => e.type === 'edit' && [...theirs].some((f) => f && slash(e.file).endsWith(`/${f}`)))) return null;
+  }
+  if (!old) return null;
+  const label = `From the session before (${old.session.label}, ${time(old.session.end)}): `;
+  const requests = old.statements.filter((s) => s.kind === 'request' && s.of !== session.id).map((s) => (s.prior ? s : { ...s, prior: true, text: label + s.text.slice(0, 1).toLowerCase() + s.text.slice(1) }));
+  return { session: old.session, read: Boolean(read), requests: requests.length > 4 ? [requests[0], ...requests.slice(-3)] : requests, notes: old.statements.filter((s) => s.note).map((s) => s.note),
+    files: new Set([...(Array.isArray(old.priorFiles) ? old.priorFiles : []), ...old.statements.filter((s) => s.kind === 'file' && s.path && /: edited /.test(s.text)).map((s) => s.path)]) };
+}
 function make(cmd, o, project, { env, out }) {
   const { h, file, folder, others, skipped, idle, left, talk } = create(cmd, o, project, env);
   if (o.json) { out(JSON.stringify({ file, ...h }, null, 2)); return 0; }
@@ -192,7 +208,7 @@ function listOthers(project, env, used, out) {
   out('Other sessions here (use one with --session <id>):');
   for (const r of rest) {
     let first = '';
-    try { first = readerFor(r.app).read(r).events.find((e) => e.type === 'request')?.text ?? ''; } catch { /* only its name, then */ }
+    try { first = readerFor(r.app).title(r) ?? ''; } catch { /* only its name, then */ }
     out(`  ${r.id}  ${time(r.updated)}  ${readerFor(r.app).label}${first ? `: ${redact(first).replace(/\s+/g, ' ').slice(0, 60)}` : ''}`);
   }
 }
@@ -204,8 +220,7 @@ function load(project) {
   let h = null;
   try { h = JSON.parse(raw); } catch { /* handled below */ }
   if (h?.tool === 'lastleft' && h.format > FORMAT) throw new UserError('This handoff was made by a newer version of lastleft.');
-  const sound = h?.tool === 'lastleft' && h.format === FORMAT && h.project && Array.isArray(h.statements) && Array.isArray(h.problems) && h.statements.every((s) => s && typeof s.id === 'string' && typeof s.text === 'string' && s.check && s.source);
-  if (!sound) throw new UserError(`${file} is damaged. Make a new handoff with "lastleft rescue"; earlier ones are in ${DIR}/previous.`);
+  if (!isSound(h)) throw new UserError(`${file} is damaged. Make a new handoff with "lastleft rescue"; earlier ones are in ${DIR}/previous.`);
   return h;
 }
 
@@ -264,13 +279,14 @@ async function hook({ env, out, err, input }) {
     await prepare();
     const project = openProject(d.cwd), own = { ...env, CLAUDE_CODE_SESSION_ID: d.session_id };
     const choice = chooseSession('rescue', {}, project, own, [], { since: SINCE(), startedIn: d.cwd });
-    let handoff = null;
-    try { handoff = JSON.parse(fs.readFileSync(path.join(project.root, DIR, 'handoff.json'), 'utf8')); } catch { /* none */ }
+    // The newest session only answered something and ended: whoever was here last knew about the older work.
+    if (choice.talk) return 0;
+    const handoff = readSound(path.join(project.root, DIR, 'handoff.json'));
     const why = reasonToBrief({ ...choice, handoff, env: own });
     if (!why) return 0;
     const { h, left } = create('rescue', {}, project, own, choice);
     // Remember who was told, so that the next handoff knows where the task came from.
-    writeFileSafe(path.join(project.root, DIR, 'handoff.json'), JSON.stringify({ ...h, briefed: [...(h.briefed ?? []), d.session_id] }, null, 1));
+    writeFileSafe(path.join(project.root, DIR, 'handoff.json'), JSON.stringify({ ...h, briefed: [...(Array.isArray(h.briefed) ? h.briefed : []), d.session_id] }, null, 1));
     const text = briefing(h, check(h, project), left ? [`${plural(left, 'note')} from an earlier session's handoff, now in ${DIR}/previous`] : [], { limit: HOOK_LIMIT - 500 });
     out(JSON.stringify({
       systemMessage: `lastleft: ${why} Its checked briefing was given to this session.`,

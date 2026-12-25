@@ -4,7 +4,7 @@ import path from 'node:path';
 import { inside, list, norm, plain, plural, realOr, sha, slash, time } from './util.js';
 import { redact } from './redact.js';
 import { gitState, hashFiles, modified, snapshot, statusWord } from './git.js';
-import { analyse, covers, essence, isProbe, testOutcome, workFolder } from './commands.js';
+import { analyse, covers, essence, isProbe, provesSuccess, testOutcome, workFolder } from './commands.js';
 import { readerFor } from './readers/index.js';
 
 export const FORMAT = 1;
@@ -45,17 +45,17 @@ export function build({ project, session, notes = [], problems = [], live = fals
     const requests = pick('request'), shown = choose(requests, MAX.requests);
     // A session that went on from an earlier handoff often holds only "carry on". The task is in the one before.
     for (const p of prior?.requests ?? []) statements.push({ ...p, id: `S${statements.length + 1}` });
-    shown.forEach((e) => add('request', e === requests.at(-1) ? 'The last request' : e === requests[0] ? 'The first request of the session' : 'An earlier request', from(e), { type: 'log' }, { quote: cutTo(e.text, MAX.request), time: e.time }));
+    shown.forEach((e) => add('request', e === requests.at(-1) ? 'The last request' : e === requests[0] ? 'The first request of the session' : 'An earlier request', from(e), { type: 'log' }, { quote: cutTo(e.text, MAX.request), time: e.time, of: session.id }));
     if (shown.length < requests.length) problems.push(`${plural(requests.length - shown.length, 'more request')} in the session ${requests.length - shown.length === 1 ? 'is' : 'are'} not listed`);
     const stop = pick('stop').at(-1), after = stop ? events.slice(events.indexOf(stop) + 1).some((e) => e.type === 'say' || e.type === 'command') : true;
     const text = `The session's last activity was ${time(session.end)}${stop && !after ? `, and it ended with this message: "${stop.text.split('\n')[0].slice(0, 200)}"` : ''}`;
     add('session', live ? `This was written from inside the session, ${time(now)}` : text, { app: session.app, text: `${session.label} session ${session.id}` }, { type: 'session', app: session.app, mark: session.mark, live });
-    if (prior) add('session', `This session went on from the handoff of ${prior.session.label} session ${prior.session.id}, last active ${time(prior.session.end)}`, { text: 'the handoff before this one' }, { type: 'opinion', why: 'what the earlier session did is known only from its own handoff' });
+    if (prior) add('session', `This session ${prior.read ? 'went on from the handoff' : 'was given the briefing'} of ${prior.session.label} session ${prior.session.id}, last active ${time(prior.session.end)}`, { text: 'the handoff before this one' }, { type: 'opinion', why: 'what the earlier session did is known only from its own handoff' });
     if (!requests.length) problems.push('no request from you was found in the session');
   }
 
   // --- the plan: quoted, never worked out ---
-  for (const n of notes) add('note', { goal: 'Goal', next: 'Next step, as noted when saving', dead: 'Dead end, already ruled out', note: 'Note' }[n.kind] ?? 'Note', { text: `note given to "lastleft save" ${time(n.time)}`, time: n.time }, { type: 'opinion' }, { quote: n.text, note: n });
+  for (const n of notes) add('note', `${n.prior ? 'From the session before: ' : ''}${{ goal: 'Goal', next: 'Next step, as noted when saving', dead: 'Dead end, already ruled out', note: 'Note' }[n.kind] ?? 'Note'}`, { text: `note given to "lastleft save" ${time(n.time)}`, time: n.time }, { type: 'opinion' }, { quote: n.text, note: n });
   if (session) {
     const step = nextStep(events);
     if (step) add('next', `${step.stated ? "The agent's last stated next step" : 'No next step was recognised. The last thing the agent said'}${step.since ? ` (${step.since} came after it)` : ''}`, from(step.event), { type: 'opinion', log: true }, { quote: step.text });
@@ -152,14 +152,16 @@ export function build({ project, session, notes = [], problems = [], live = fals
   }
   if (!tests.length && session) add('test', 'No test command was recognised in the session', { text: `${session.label} session ${session.id}` }, { type: 'none' });
 
-  const last = new Map();
-  // The same command with another `| tail`, or with `cd here &&` before it, is still the same command.
-  for (const c of commands) last.set(`${c.cwd} ${analyse(c.command).test ?? essence(c.command)}`, c);
-  const failed = [...last.values()].filter((c) => {
-    if (shownTests.has(c)) return false;
-    if (analyse(c.command).isTest) return testOutcome(c).outcome === 'failed' && !tests.slice(tests.indexOf(c) + 1).some((t) => folder(t) === folder(c) && testOutcome(t).outcome === 'passed' && covers(t.command, c.command));
-    return c.state === 'done' && c.exit > 0 && !isProbe(c.command);
-  });
+  // A failure stands until the same command (with another `| tail`, or after `cd`) is seen to succeed.
+  const open = new Map();
+  for (const c of commands) {
+    const key = `${c.cwd} ${analyse(c.command).test ?? essence(c.command)}`;
+    if (analyse(c.command).isTest) {
+      const { outcome } = testOutcome(c);
+      if (outcome === 'failed') { open.delete(key); open.set(key, c); } else if (outcome === 'passed') for (const [k, f] of open) if (analyse(f.command).isTest && folder(f) === folder(c) && covers(c.command, f.command)) open.delete(k);
+    } else if (c.state === 'done' && c.exit > 0) { if (!isProbe(c.command)) { open.delete(key); open.set(key, c); } } else if (c.state === 'done' && c.exit === 0 && provesSuccess(c.command)) open.delete(key);
+  }
+  const failed = [...open.values()].filter((c) => !shownTests.has(c));
   if (failed.length > MAX.errors) problems.push(`${plural(failed.length - MAX.errors, 'earlier failed command')} ${failed.length - MAX.errors === 1 ? 'is' : 'are'} not listed`);
   for (const c of failed.slice(-MAX.errors)) result('error', `A command${where(c)} failed ${time(c.ended ?? c.time)} ${analyse(c.command).isTest ? `(${testOutcome(c).why})` : `with exit code ${c.exit}`} and the same command did not succeed later`, c, 'failed', lastLines(c.output));
   for (const c of all.filter((x) => x.state === 'open').slice(-2)) add('error', 'A command was started and no result was recorded; the session stopped first', from(c), { type: 'opinion', log: true, why: 'whether it finished is unknown' }, { command: c.command });

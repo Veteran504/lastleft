@@ -1,14 +1,18 @@
 /** Hides likely passwords and keys. Errs on the side of hiding. */
 const HIDE = '[hidden]';
-/** Words that follow "password:" or "token =" in code and in sentences without being one. */
-const WORDS = new Set('a an and any are as async at await be before bool boolean but by bytes can cannot char check does empty expired expires false field fields for form from function has hash hashed hashing if in input int integer invalid is it keyof length let login max min missing model must name never new nil no none not null number object of on one only optional option options or page param parameter props reads readonly record required reset return returns self should so str string struct text that the then this to true type types undefined unknown use used user users uuid value values var varchar void was when where which will with without you your'.split(' '));
-/** Is this value plainly code or prose? Then hiding it would only damage the text. */
+/** Words that follow "password:" in code and in sentences without being one. Anything else is hidden: when in doubt, hide. */
+const WORDS = new Set('any as async await bool boolean bytes char const expired field fields function hash hashed hashing int integer invalid keyof missing must never new nil none not null number object optional props readonly required reset self should str string struct text the this type types undefined unknown uuid varchar void'.split(' '));
+const TYPES = 'String|Number|Boolean|Buffer|Bytes|Str|Text|Integer|Any|None|Object|SecretStr|Optional|Union|List|Array|Record|Promise|Map|Maybe|Option|Annotated|Literal|Readonly|Partial|Ref|Uint8Array';
+const PLAIN_TYPE = new RegExp(`^(?:${TYPES})(?:[<[].*)?$`), OWNERS = /^(?:req|res|request|response|this|self|config|cfg|user|props|state|params|options|opts|ctx|data|body|settings|session|event|args|form|input|result|row|account)(?:\.[A-Za-z_$]+)+$/;
+/** Is this value plainly code or prose, so that hiding it would only damage the text? */
 function ordinary(name, value, rest) {
-  if (/^\\?["']/.test(value)) return false;
-  const v = value.replace(/[;,.)\]}|?!:]+$/, '');
-  if (WORDS.has(v.toLowerCase()) || /^(?:<|\{|\[|\(|=>)/.test(v)) return true;
-  // getToken(user), req.body.password, Type<T>, Type | null
-  return /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*[(<[]/.test(value) || (/^[A-Za-z_$]+(?:\.[A-Za-z_$]+)+$/.test(v) && !/=$/.test(name)) || (/:\s*$/.test(name) && /^[A-Z][A-Za-z]+$/.test(v) && /^\s*(?:[|;,)=]|$)/.test(rest + (value.slice(v.length)))) ;
+  const word = /([\w-]+)(?:\\?["'])?\s*[=:]\s*$/.exec(name)?.[1] ?? '';
+  // NAME=value, SCREAMING_NAMES and Header-Names carry real values. So does anything in quotes.
+  if (/[^\s=:]=$/.test(name) || /^\\?["']/.test(value) || word.includes('-') || (/[A-Z]/.test(word) && word === word.toUpperCase())) return false;
+  const v = value.replace(/[;,.)\]}|?]+$/, ''), line = (value + rest).split('\n')[0];
+  return WORDS.has(v.toLowerCase()) || PLAIN_TYPE.test(v) || OWNERS.test(v) || /^(?:[{[(]\s*$|\{\s*\}|\[\s*\]|=>)/.test(line)
+    // a whole call, getToken(user), with nothing but punctuation after it
+    || /^[A-Za-z_$]+(?:\.[A-Za-z_$]+)*\((?:[^()]|\([^()]*\))*\)(?:[;,)\]}\s]|$)/.test(line);
 }
 const RULES = [
   [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, HIDE],

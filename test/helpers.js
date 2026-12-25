@@ -28,6 +28,8 @@ export function world({ git = true, commit = true } = {}) {
     /** Runs check and returns {id: {...}} plus a finder by kind and text. */
     async check(...a) { const r = await w.run('check', '--json', ...a), j = r.json(); return { ...j, code: r.code, get: (kind, re = /./) => j.statements.find((s) => s.kind === kind && re.test(`${s.text} ${s.command ?? ''} ${s.quote ?? ''}`)) }; },
     handoff: () => JSON.parse(fs.readFileSync(path.join(root, '.lastleft', 'handoff.json'), 'utf8')),
+    /** Dates the handoff back, as if it had been made then. */
+    made(ms) { const f = path.join(root, '.lastleft', 'handoff.json'), h = JSON.parse(fs.readFileSync(f, 'utf8')); fs.writeFileSync(f, JSON.stringify({ ...h, created: ms })); },
     markdown: () => fs.readFileSync(path.join(root, '.lastleft', 'HANDOFF.md'), 'utf8'),
   };
   if (git) {
