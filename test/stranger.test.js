@@ -5,6 +5,8 @@ import { claude, fs, HAS_SQLITE, old, opencode, path, world } from './helpers.js
 import { covers, essence, isProbe, testOutcome } from '../src/commands.js';
 import { redact } from '../src/redact.js';
 import { nextStep } from '../src/build.js';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { main } from '../src/cli.js';
 
 const H = 3600e3, TASK = 'Build an invoice importer: never delete rows, use Decimal';
@@ -179,4 +181,10 @@ test('labels in quotes are not a wish to go on; reading HANDOFF.md is', async ()
 test('hiding stays fast on very long lines', () => {
   for (const t of ['token: abc.def(gh ij)\n'.repeat(45000), 'ab12'.repeat(60000), 'some_snake_case_name_'.repeat(12000), '"password":"'.repeat(20000)]) { const at = Date.now(); redact(t); assert.ok(Date.now() - at < 3000, `${Date.now() - at} ms for ${t.slice(0, 20)}`); }
   for (const t of ['https://hooks.slack.com/services/' + 'T0/B0/abcDEF123456', 'SG.' + 'a1'.repeat(11) + '.' + 'b2'.repeat(20), 'whsec_' + 'A1b2'.repeat(8), '**Password:** Sup3rS3cret99']) assert.match(redact(t), /\[hidden\]/, t);
+});
+
+test('a reader that closes the pipe early gets no crash', async () => {
+  const w = world(), c = claude(w); for (let i = 0; i < 5; i++) c.ask(`Log ${i}\n${'something long happened here\n'.repeat(400)}`); c.save(); await w.run('rescue');
+  const p = spawn(process.execPath, [fileURLToPath(new URL('../bin/lastleft.js', import.meta.url)), 'resume', '--full'], { cwd: w.root, env: { ...process.env, ...w.env, CLAUDE_CONFIG_DIR: '', XDG_DATA_HOME: '' } });
+  let err = ''; p.stderr.on('data', (d) => { err += d; }); p.stdout.once('data', () => p.stdout.destroy()); await new Promise((ok) => p.on('close', ok)); assert.equal(err, '');
 });
