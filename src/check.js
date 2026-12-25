@@ -126,7 +126,7 @@ export function rerun(statement, project, { timeout, say }) {
   if (r.error) return unknown(r.error.code === 'ETIMEDOUT' ? `run again now, but stopped after ${timeout} seconds` : `it could not be started: ${plain(r.error.message)}`);
   const output = redact(plain(`${r.stdout}\n${r.stderr}`));
   // The shell didn't know the command: that says nothing about the project.
-  if (r.status && !testSummary(output) && (r.status === 127 || /command not found|is not recognized as (?:the|a) name of/i.test(output.slice(0, 2000)))) return { ...unknown(`run again now, but a command was not found in ${sh.name}`), output: output.trim().split('\n').slice(0, 3).join('\n').slice(0, 300), ran: true };
+  if (r.status && !testSummary(output) && (sh.name === 'PowerShell' ? /CommandNotFoundException|PSSecurityException|is not recognized as (?:the|a) name of/.test(output.replace(/\s+/g, ' ')) : r.status === 127)) return { ...unknown(`run again now, but a command was not found or not allowed in ${sh.name}`), output: output.trim().split('\n').slice(0, 3).join('\n').slice(0, 300), ran: true };
   const got = isTest ? testOutcome({ command, state: 'done', exit: r.status, output }) : { outcome: r.status === 0 ? 'passed' : 'failed', why: `exit code ${r.status}` };
   const tail = output.split('\n').filter((l) => l.trim()).slice(-8).join('\n').slice(-700);
   if (got.outcome === 'unknown') return { ...unknown(`run again now, but the result is unclear: ${got.why}`), output: tail, ran: true };

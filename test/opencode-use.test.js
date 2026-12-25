@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { claude, fs, HAS_SQLITE, old, opencode, path, world } from './helpers.js';
 import { isTestSegment, testsOnly } from '../src/commands.js';
+import * as reader from '../src/readers/opencode.js';
 
 const opt = { skip: !HAS_SQLITE && 'this Node has no SQLite' }, win = process.platform === 'win32';
 const statement = (w, kind, re = /./) => w.handoff().statements.find((s) => s.kind === kind && re.test(`${s.text} ${s.quote ?? ''}`));
@@ -13,7 +14,7 @@ test('commands of OpenCode on Windows run again in PowerShell', { skip: !HAS_SQL
   await w.run('rescue'); const r = await w.run('check', '--rerun'); assert.match(r.err, /Running in PowerShell/); assert.match(r.out, /run again now: passed/);
 });
 test('a command the shell does not know proves nothing', async () => {
-  const w = world(); claude(w).ask('x').bash('./tests.sh', { exit: 1, output: '1 failed' }).save(); await w.run('rescue'); const t = (await w.check('--rerun')).get('test'); assert.equal(t.status, 'unknown'); assert.match(t.evidence, /a command was not found in/);
+  const w = world(); claude(w).ask('x').bash('./tests.sh', { exit: 1, output: '1 failed' }).save(); await w.run('rescue'); const t = (await w.check('--rerun')).get('test'); assert.equal(t.status, 'unknown'); assert.match(t.evidence, /a command was not found or not allowed in/);
 });
 test('a command the user ran counts too', opt, async () => {
   const w = world(); old(w); const s = await opencode(w); s.ask('x').shell('npm test', 0, '# fail 0'); s.message('shell', { command: 'npm test', status: 'completed', exit: 1, output: '# fail 2' }); s.close(); await w.run('rescue'); assert.match(statement(w, 'test').text, /failed/); assert.equal(statement(w, 'test').quote, '# fail 2');
@@ -51,4 +52,32 @@ test('a database in use, or left by a crash, is read without a trace', opt, asyn
   const p = spawn(process.execPath, ['--input-type=module', '-e', `import { DatabaseSync } from 'node:sqlite'; const db = new DatabaseSync(process.argv[1]); db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE session_v2 SET title='in the log'"); console.log('ready'); setInterval(() => {}, 1000);`, s.file], { stdio: ['ignore', 'pipe', 'ignore'] });
   await new Promise((ok) => p.stdout.once('data', ok)); const files = () => Object.fromEntries(fs.readdirSync(dir).sort().map((f) => [f, fs.readFileSync(path.join(dir, f)).toString('base64')]));
   for (const killed of [false, true]) { if (killed) { p.kill('SIGKILL'); await new Promise((ok) => p.once('close', ok)); } let was; try { was = files(); } catch { was = null; /* locked by its user */ } assert.match((await w.run('rescue')).out, /OpenCode ses_/); if (was) assert.deepEqual(files(), was, `killed: ${killed}`); }
+});
+test('PowerShell reads a backslash differently: nothing but tests runs', () => {
+  for (const c of ['node --test tests\\; git commit -qam wip', 'node --test "tests\\"; git commit -qam wip', './tests.sh', 'node --test \u201ca; git push\u201d']) assert.equal(testsOnly(c, 'powershell'), null, c);
+  assert.equal(testsOnly('node --test tests\\a.test.js', 'powershell').command, 'node --test tests\\a.test.js'); assert.ok(testsOnly('./tests.sh', 'bash'));
+});
+test('a really failing test stays failed, whatever it prints', async () => {
+  const w = world(); w.write('tests.sh', 'echo "x: command not found"; exit 1\n'); claude(w).ask('x').bash('bash ./tests.sh', { exit: 1, output: 'no' }).save(); await w.run('rescue'); assert.match((await w.run('check', '--rerun')).out, /run again now: failed/);
+});
+test('PowerShell: a missing or blocked command is unknown', { skip: !HAS_SQLITE || !win }, async () => {
+  const w = world(), s = await opencode(w); s.ask('x').shell('.\\packages\\web\\scripts\\run-tests.ps1', 0, '').close(); await w.run('rescue'); const t = (await w.check('--rerun')).get('test'); assert.equal(t.status, 'unknown'); assert.match(t.evidence, /not found or not allowed/);
+});
+test('a finished subagent is no problem; two open ones are both named', async () => {
+  const w = world(), c = claude(w).ask('x'); c.result(c.use('Task', { description: 'one' }), 'done'); c.say('Going on.'); c.use('Task', { description: 'two' }); c.use('Task', { description: 'three' }); c.save(); await w.run('rescue');
+  assert.deepEqual(w.handoff().problems, []); assert.deepEqual(w.handoff().statements.filter((s) => /subagent/.test(s.text)).map((s) => s.quote), ['two', 'three']);
+});
+test('a newer session with only a command of the user does not hide the work', async () => {
+  const w = world(); claude(w, { start: Date.now() - 7200e3 }).ask('The task').bash('ls').limit().save(); const n = claude(w, { id: '22222222-2222-3333-4444-555555555555' }); n.rec('user', { message: { role: 'user', content: '<bash-input>git status</bash-input>' } }); n.rec('user', { message: { role: 'user', content: '<bash-stdout>clean</bash-stdout><bash-stderr></bash-stderr>' } }); n.save();
+  await w.run('rescue'); assert.ok(statement(w, 'request', /The task/)); assert.equal(w.handoff().session.id, '11111111-2222-3333-4444-555555555555');
+});
+test('after an undo, check does not say the session went on', opt, async () => {
+  const w = world(), s = await opencode(w); s.ask('Task A').say('Done.').ask('Task B').say('Next B.'); const id = s.db.prepare('SELECT id FROM session_message ORDER BY seq LIMIT 1 OFFSET 2').get().id;
+  s.db.exec('ALTER TABLE session_v2 ADD COLUMN revert TEXT'); s.db.prepare('UPDATE session_v2 SET revert=?').run(JSON.stringify({ messageID: id })); s.close(); await w.run('rescue'); assert.match((await w.check()).get('session').evidence, /nothing was recorded in it after/);
+});
+test('a busy database is read every time', opt, async () => {
+  const w = world(), s = await opencode(w); s.ask('x').close();
+  const p = spawn(process.execPath, ['--input-type=module', '-e', "import { DatabaseSync } from 'node:sqlite'; const db = new DatabaseSync(process.argv[1], { timeout: 5000 }); db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=3'); console.log('ready'); for (let i = 0; ; i++) { db.exec(`UPDATE session_v2 SET title='${i}'`); if (i % 50 === 0) db.exec('PRAGMA wal_checkpoint(TRUNCATE)'); }", s.file], { stdio: ['ignore', 'pipe', 'ignore'] });
+  await new Promise((ok) => p.stdout.once('data', ok)); await reader.ready();
+  try { for (const end = Date.now() + 1500; Date.now() < end;) { const problems = [], found = reader.find({ accepts: () => true, env: w.env, problems }); assert.equal(found.length, 1, problems.join()); } } finally { p.kill('SIGKILL'); await new Promise((ok) => p.once('close', ok)); }
 });

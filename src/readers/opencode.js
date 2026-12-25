@@ -38,13 +38,16 @@ export class Database {
     try { live = fs.statSync(`${file}-wal`).size > 0; } catch { /* no WAL */ }
     // A WAL without its index means a crash. Reading it would make SQLite create a file next to OpenCode's own.
     if (live && !fs.existsSync(`${file}-shm`)) throw new Error('OpenCode did not close it properly; start OpenCode once, then try again');
-    const url = pathToFileURL(file);
-    if (!live) url.searchParams.set('immutable', '1');
+    this.file = file; this.live = live;
     // While OpenCode is using it, not even the shared index beside the database is written to. Where that can't be done, SQLite reads it its usual way.
-    if (live) url.searchParams.set('readonly_shm', '1');
-    const open = (at) => { const db = new sqlite.DatabaseSync(at, { readOnly: true, timeout: 5000 }); try { db.prepare('SELECT * FROM session_v2 LIMIT 1').get(); } catch (e) { if (!/no such table/.test(e.message)) { db.close(); throw e; } } return db; };
-    try { this.db = open(url); } catch (e) { if (!live) throw e; this.db = open(file); }
-    const k = sqlite.constants;
+    try { this.#open(true); this.rows('session_v2', { id: '' }); } catch (e) { if (!live) { this.close(); throw e; } this.#open(false); }
+  }
+  #open(quiet) {
+    this.close();
+    const url = pathToFileURL(this.file), k = sqlite.constants;
+    url.searchParams.set(...(this.live ? ['readonly_shm', '1'] : ['immutable', '1']));
+    this.quiet = quiet && this.live;
+    this.db = new sqlite.DatabaseSync(quiet ? url : this.file, { readOnly: true, timeout: 5000 });
     if (this.db.setAuthorizer && k?.SQLITE_READ !== undefined) {
       this.db.setAuthorizer((action, table) => (action === k.SQLITE_SELECT || action === k.SQLITE_FUNCTION || (action === k.SQLITE_READ && TABLES.includes(table)) ? k.SQLITE_OK : k.SQLITE_DENY));
     }
@@ -55,11 +58,16 @@ export class Database {
     const cols = Object.keys(where);
     if (![...cols, ...order].every((c) => /^[a-z_]+$/.test(c))) throw new Error('bad column name');
     const sql = `SELECT * FROM ${table}${cols.length ? ` WHERE ${cols.map((c) => `${c} = ?`).join(' AND ')}` : ''}${order.length ? ` ORDER BY ${order.join(', ')}` : ''}`;
-    let st;
-    try { st = this.db.prepare(sql); } catch (e) { if (/no such (?:table|column)/.test(e.message)) return null; throw e; }
-    return st.all(...cols.map((c) => where[c]));
+    const get = () => this.db.prepare(sql).all(...cols.map((c) => where[c]));
+    try { return get(); } catch (e) {
+      if (/no such (?:table|column)/.test(e.message)) return null;
+      if (!this.quiet) throw e;
+      // OpenCode was just rewriting its log.
+      this.#open(false);
+      return get();
+    }
   }
-  close() { this.db.close(); }
+  close() { this.db?.close(); this.db = null; }
 }
 const using = (file, fn) => { const db = new Database(file); try { return fn(db); } finally { db.close(); } };
 const json = (s) => { try { const v = JSON.parse(s); return v && typeof v === 'object' ? v : null; } catch { return null; } };
@@ -95,6 +103,11 @@ export function open(id, env) {
   return null;
 }
 
+/** Ids of the messages the user has undone. They stay in the database until the session goes on. */
+function undone(db, table, id, messages) {
+  const at = json(db.rows(table, { id })?.[0]?.revert)?.messageID, cut = at ? messages.findIndex((m) => m.id === at) : -1;
+  return new Set(cut < 0 ? [] : messages.slice(cut).map((m) => m.id));
+}
 const stamp = (row) => sha(`${row.type ?? ''}\n${row.data}`);
 export function read(ref) {
   const s = { app, label, id: ref.id, cwd: ref.cwd, file: ref.file, start: null, end: null, events: [], problems: [] };
@@ -103,9 +116,8 @@ export function read(ref) {
   using(ref.file, (db) => {
     const v2 = ref.table === 'session_v2';
     let messages = db.rows(v2 ? 'session_message' : 'message', { session_id: ref.id }, v2 ? ['seq'] : ['time_created', 'id']) ?? [];
-    // Messages the user has undone are still there until the session goes on.
-    const revert = json(db.rows(ref.table, { id: ref.id })?.[0]?.revert), cut = revert?.messageID ? messages.findIndex((m) => m.id === revert.messageID) : -1;
-    if (cut >= 0) { s.problems.push(`${messages.length - cut} message${messages.length - cut > 1 ? 's' : ''} at the end of the OpenCode session had been undone and ${messages.length - cut > 1 ? 'are' : 'is'} left out`); messages = messages.slice(0, cut); }
+    const gone = undone(db, ref.table, ref.id, messages).size;
+    if (gone) { s.problems.push(`${gone} message${gone > 1 ? 's' : ''} at the end of the OpenCode session had been undone and ${gone > 1 ? 'are' : 'is'} left out`); messages = messages.slice(0, -gone); }
     const parts = db.rows(v2 ? 'session_part' : 'part', { session_id: ref.id }, v2 ? ['ordinal'] : ['id']) ?? [];
     const byMessage = new Map();
     for (const p of parts) { if (!byMessage.has(p.message_id)) byMessage.set(p.message_id, []); byMessage.get(p.message_id).push(p); }
@@ -138,7 +150,7 @@ export function read(ref) {
       // A command the user ran there.
       if (kind === 'shell' && typeof d.command === 'string') {
         const out = typeof d.output === 'string' ? d.output : [].concat(d.output?.text ?? d.output?.content ?? []).map((x) => x?.text ?? x).join('\n'), done = typeof d.exit === 'number';
-        s.events.push({ type: 'command', command: d.command, cwd: path.resolve(ref.cwd), shell: shellOf(d.command), state: done ? 'done' : 'open', exit: done ? d.exit : null, why: done ? null : 'no result was recorded', output: plain(out).slice(-TAIL), time: at, ended: d.time?.completed || at, src: mSrc });
+        s.events.push({ type: 'command', command: d.command, user: true, cwd: path.resolve(ref.cwd), shell: shellOf(d.command), state: done ? 'done' : 'open', exit: done ? d.exit : null, why: done ? null : 'no result was recorded', output: plain(out).slice(-TAIL), time: at, ended: d.time?.completed || at, src: mSrc });
         continue;
       }
       if (kind === 'idle' && d.error) { s.last = 'stop'; s.events.push({ type: 'stop', text: plain(d.error.message || d.error.type), limit: d.error.status === 429 || /limit/i.test(d.error.type || ''), time: at, src: mSrc }); continue; }
@@ -165,7 +177,7 @@ export function read(ref) {
 
 const str = (x) => (typeof x === 'string' ? x : null);
 /** OpenCode doesn't record the shell. On Windows it takes PowerShell, unless it is told otherwise. */
-const shellOf = (c) => (process.platform !== 'win32' || /<<-?\s*['"]?\w|\/dev\/null|(?:^|[\s;&|])(?:export\s+\w+=|source\s|\[\[|fi(?=\s|;|$)|done(?=\s|;|$))|^\s*\w+=\S*\s+\w/.test(c) ? 'bash' : 'powershell');
+const shellOf = (c) => (process.platform !== 'win32' || /<<-?\s*['"]?\w|\/dev\/null|(?:^|[\s;&|])(?:export\s+\w+=|source\s|\[\[|fi(?=\s|;|$)|done(?=\s|;|$))|(?:^|&&|;)\s*\w+=\S*\s+\w/.test(c) ? 'bash' : 'powershell');
 /** Subagents that only look around. */
 const LOOKS = /^(?:explore|plan|scout)$/i;
 function tool(s, p, time, src, ref, away) {
@@ -185,7 +197,7 @@ function tool(s, p, time, src, ref, away) {
     s.events.push(e);
     return;
   }
-  if (name === 'execute' || (name === 'subagent' && !LOOKS.test(i.agent ?? ''))) s.worked = true;
+  if (st.status !== 'error') if (name === 'execute' || (name === 'subagent' && !LOOKS.test(i.agent ?? ''))) s.worked = true;
   if (!ok) {
     const asks = name === 'question' && Array.isArray(i.questions) ? i.questions.map((q) => plain(q?.question)).filter(Boolean).join('\n') : '';
     if (asks || (name === 'subagent' && st.status !== 'error')) s.events.push({ type: 'open', what: asks ? 'question' : 'subagent', text: asks || plain(i.description ?? i.prompt ?? '').slice(0, 600), time, src });
@@ -223,7 +235,8 @@ export function since(mark) {
     return using(mark.file, (db) => {
       const v2 = mark.table === 'session_v2';
       if (!db.rows(mark.table, { id: mark.id })?.length) return null;
-      const messages = db.rows(v2 ? 'session_message' : 'message', { session_id: mark.id }) ?? [], parts = db.rows(v2 ? 'session_part' : 'part', { session_id: mark.id }) ?? [];
+      const all = db.rows(v2 ? 'session_message' : 'message', { session_id: mark.id }, v2 ? ['seq'] : ['time_created', 'id']) ?? [], gone = undone(db, mark.table, mark.id, all);
+      const messages = all.filter((m) => !gone.has(m.id)), parts = (db.rows(v2 ? 'session_part' : 'part', { session_id: mark.id }) ?? []).filter((p) => !gone.has(p.message_id));
       const requests = messages.filter((m) => (v2 ? m.type === 'user' && m.seq > mark.after : json(m.data)?.role === 'user' && m.time_created > mark.after)).length;
       return { requests, activity: requests + parts.filter((p) => p.time_created > mark.end).length };
     });

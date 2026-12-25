@@ -168,7 +168,7 @@ export function read(ref) {
     // "! npm test": a command the user ran. Its output comes in the next record, an exit code never.
     if (d.type === 'user' && !d.isSidechain) {
       const t = textOf(d.message?.content).trim(), typed = /^<bash-input>([\s\S]*?)<\/bash-input>/.exec(t)?.[1];
-      if (typed) { add({ type: 'command', command: typed, cwd, shell: 'bash', state: 'done', exit: null, output: '', why: 'the user ran it, and no exit code is recorded' }, d, buf, offset); byUser = s.events.at(-1); return; }
+      if (typed) { add({ type: 'command', command: typed, user: true, cwd, shell: 'bash', state: 'done', exit: null, output: '', why: 'the user ran it, and no exit code is recorded' }, d, buf, offset); byUser = s.events.at(-1); return; }
       if (/^<bash-std(?:out|err)>/.test(t)) { if (byUser) { byUser.output = plain(t.replace(/<\/?bash-std(?:out|err)>/g, '\n')).slice(-TAIL); byUser.ended = Date.parse(d.timestamp) || null; byUser = null; } return; }
     }
     const ask = requestText(d);
@@ -208,6 +208,7 @@ export function read(ref) {
       if (!o) continue;
       if (o.asked) { const pairs = b.is_error ? [] : answers(r, b.content).map(({ q, a }) => ({ q: plain(q), a: plain(a), choices: o.asked.flatMap((x) => (Array.isArray(x?.options) ? x.options : [])).map((x) => String(x?.label ?? '')) })); if (pairs.length) add({ type: 'answer', pairs }, d, buf, offset); continue; }
       if (o.plan) { o.plan.agreed = !b.is_error; if (typeof r.plan === 'string' && r.plan.trim()) o.plan.text = plain(r.plan); continue; }
+      if (o.agent !== undefined) continue;
       if (o.edit) { if (!b.is_error && o.edit.file) add({ type: 'edit', file: path.resolve(cwd, o.edit.file), text: o.edit.text, by: 'the agent' }, d, buf, offset); continue; }
       if (o.task) { const id = r.task?.id ?? /#(\d+)/.exec(textOf(b.content))?.[1]; add({ type: 'todo', id: String(id ?? o.task), text: o.task, done: false }, d, buf, offset); continue; }
       if (r.backgroundTaskId) away.set(b.tool_use_id, o.event);

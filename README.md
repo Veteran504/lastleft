@@ -75,7 +75,7 @@ lastleft check            # nothing is run
 lastleft check --rerun    # shows the recorded test command, then runs it again
 ```
 
-`--rerun` runs only the tests, in their folder. Whatever else was on that command line (`git push`, a script that edits files) is left out. If it isn't certain that only tests would run (a loop, a subshell, a variable, a flag that rewrites snapshots), it says so and runs nothing. Commands from OpenCode on Windows run in PowerShell, as they do there.
+`--rerun` runs only the tests, in their folder. Whatever else was on that command line (`git push`, a script that edits files) is left out. If it isn't certain that only tests would run (a loop, a subshell, a variable, a flag that rewrites snapshots), it says so and runs nothing. OpenCode doesn't record which shell it used, so on Windows its commands run in PowerShell unless they are clearly written for a Unix shell.
 
 | Command | Does |
 |---|---|

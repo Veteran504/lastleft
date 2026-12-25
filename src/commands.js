@@ -173,12 +173,14 @@ const DOES = /^(?:.*[:_-])?(?:deploy|publish|release|push|upload|migrat\w*|seed|
 export function testsOnly(cmd, shell, cwd = '.') {
   const ps = shell === 'powershell', all = segments(cmd), last = all.findLastIndex((s) => isTestSegment(s.text));
   if (last < 0) return null;
+  // PowerShell reads some signs differently from a Unix shell: after a backslash a line goes on, and curly quotes are quotes.
+  if (ps && /\\["';&|<>#]|[\u2018-\u201f]/.test(cmd)) return null;
   let dir = path.resolve(cwd), at = null;
   const kept = [];
   for (const [i, s] of all.slice(0, last + 1).entries()) {
     // Redirections go: what the tests print is wanted here, not in a file.
     const t = s.text.replace(/\s+(?:\d|&|\*)?>&\d(?=\s|$)|\s+(?:\d|&|\*)?>>?\s*(?:"[^"]*"|'[^']*'|[^\s"']+)(?=\s|$)/g, '').trim(), test = isTestSegment(t), [half, none] = unquoted(t), before = all[i - 1]?.sep;
-    if (ps && /^["'&]/.test(t)) return null; // `& "C:\npm.cmd" test` lost its `&`
+    if (ps && test && (/^["'&]/.test(t) || /\.sh(?=\s|$)/.test(t))) return null; // `& "C:\npm.cmd" test` lost its `&`; a .sh file opens elsewhere
     if (/^(?:[({!]|(?:do|done|then|else|elif|fi|if|while|until|for|foreach|case|esac|function|select|try|switch|popd|eval|trap|alias|unset|sudo|doas|runas)\b)/i.test(none) || /^[\w-]+\s*\(\)/.test(none)) return null;
     if (/^(?:cd|pushd|Set-Location)(?=\s|$)/.test(t)) { const to = target(t); if (!to || before === '||' || before === '|') return null; dir = path.resolve(dir, fromBash(to)); continue; }
     if (test) {

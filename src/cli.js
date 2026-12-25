@@ -99,7 +99,7 @@ function chooseSession(cmd, o, project, env, problems, auto = null) {
   const use = (ref, s, idle = 0) => ({ ref, session: s, others: all.length - 1, own: own.includes(ref), skipped: cmd === 'rescue' && own.length > 0 && !own.includes(ref), idle });
   // Trying again after a limit leaves newer sessions in which nothing happened. The work is in an older one.
   let asked = null, idle = 0, talk = null;
-  const did = (s) => s.events.some((e) => e.type === 'edit' || e.type === 'command') || s.planned || s.worked || s.events.some((e) => e.type === 'todo') ;
+  const did = (s) => s.events.some((e) => e.type === 'edit' || (e.type === 'command' && !e.user)) || s.planned || s.worked || s.events.some((e) => e.type === 'todo') ;
   // Files were read and a next step was announced: perhaps a plan, perhaps an answer. An older session that was cut off comes first.
   const plan = (s) => (s.tools ?? 0) > 2 && nextStep(s.events)?.stated;
   let maybe = null;

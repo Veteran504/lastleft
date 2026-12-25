@@ -118,8 +118,9 @@ export function build({ project, session, notes = [], problems = [], live = fals
     const plan = pick('plan').findLast((e) => e.text && e.agreed !== false), sum = pick('summary').at(-1);
     if (plan) add('plan', `The plan the agent presented ${time(plan.time)}, ${plan.agreed ? 'and the user agreed to' : 'with no answer in the record'}`, from(plan), { type: 'opinion', log: true, why: 'how much of a plan is done is not recorded' }, { quote: cutTo(plan.text, MAX.plan), time: plan.time, of: session.id, agreed: plan.agreed });
     if (sum) add('summary', `The agent's own summary, ${time(sum.time)}, when the session had become too long; what was open then${after(sum) ? ` (${after(sum)} came after it)` : ''}`, from(sum), { type: 'opinion', log: true, why: "the agent's own words, not facts" }, { quote: cutTo(openParts(sum.text), 3000) });
-    const waits = pick('open').at(-1), then = waits && events.slice(events.indexOf(waits) + 1);
-    if (waits && !then.some((e) => ['say', 'request', 'answer'].includes(e.type))) add('next', waits.what === 'question' ? 'The agent had asked this, and it was not answered' : 'A subagent was at work on this when the session stopped', from(waits), { type: 'opinion', log: true, why: 'what was open can only be read in the log' }, { quote: waits.text });
+    // What was still open when it stopped: nothing was said after it.
+    const waits = pick('open').filter((e) => !events.slice(events.indexOf(e) + 1).some((x) => ['say', 'request', 'answer'].includes(x.type)));
+    for (const e of waits.slice(-4)) add('next', e.what === 'question' ? 'The agent had asked this, and it was not answered' : 'A subagent was at work on this when the session stopped', from(e), { type: 'opinion', log: true, why: 'what was open can only be read in the log' }, { quote: e.text });
     const todo = openTodos(pick('todo'));
     if (todo.open.length) add('next', `Still open on the agent's own to-do list (${plural(todo.open.length, 'item')})`, from(todo.event), { type: 'opinion', log: true }, { quote: todo.open.map((t) => `- ${t}`).join('\n') });
   }
@@ -238,7 +239,7 @@ export function build({ project, session, notes = [], problems = [], live = fals
   const shown = new Set([...shownTests, ...failed]);
   for (const c of all.filter((x) => !shown.has(x) && x.state !== 'open').slice(-MAX.commands)) {
     const how = c.state === 'done' ? (c.exit === null ? `finished (${c.why})` : `ended with exit code ${c.exit}`) : `has no known result: ${c.why}`;
-    add('command', `Run ${time(c.time)}${here(c) ? where(c) : ` in another folder, ${c.cwd}`}; it ${how}`, from(c), { type: 'log' }, { command: c.command, show: display(c.command) });
+    add('command', `Run${c.user ? ' by the user' : ''} ${time(c.time)}${here(c) ? where(c) : ` in another folder, ${c.cwd}`}; it ${how}`, from(c), { type: 'log' }, { command: c.command, show: display(c.command) });
   }
 
   problems.push(...(session?.problems ?? []));
