@@ -75,7 +75,7 @@ lastleft check            # nothing is run
 lastleft check --rerun    # shows the recorded test command, then runs it again
 ```
 
-`--rerun` runs only the tests, in their folder. Whatever else was on that command line (`git push`, a script that edits files) is left out. If it isn't certain that only tests would run (a loop, a subshell, a variable, a flag that rewrites snapshots), it says so and runs nothing. OpenCode doesn't record which shell it used, so on Windows its commands run in PowerShell unless they are clearly written for a Unix shell.
+`--rerun` runs only the tests, in their folder. Whatever else was on that command line (`git push`, a script that edits files) is left out. If it isn't certain that only tests would run, it says so and runs nothing.
 
 | Command | Does |
 |---|---|
@@ -86,6 +86,16 @@ lastleft check --rerun    # shows the recorded test command, then runs it again
 | `setup` | Adds (or removes) the hook that does both when Claude Code starts |
 
 `--session <id>` picks another session (`rescue` lists the last few), `--json` prints JSON, and `lastleft --help` lists the rest. `check` ends with exit code 0 when nothing changed, 1 when something did and 2 when it could not run.
+
+## What a handoff holds
+
+- **What you asked**, word for word.
+- **What you decided** along the way: answers in the agent's question boxes, the question before a short "yes" or "the second one", a plan you agreed to.
+- **What was done:** the files the session changed, the state of git, the last result of the tests, and the commands that failed and never succeeded later. A command that ran in the background gets its result from the app's later report.
+- **What was open:** the end of the agent's last message, its to-do list, a question still waiting for you, and its own summary if the app had shortened ("compacted") a long session.
+- **Your notes** from `lastleft save`.
+
+When the next session is cut off too, `rescue` carries the task on: the first session's requests, decisions and notes stay in the new handoff, marked as such.
 
 ## What it checks
 
@@ -101,10 +111,6 @@ lastleft check --rerun    # shows the recorded test command, then runs it again
 
 It doesn't guess. `npm test | tail` hides the exit code of the tests, so unless the output has a summary line the result is called unknown. The next step is a quote from the end of the agent's last message, not a summary.
 
-Much of what you decide isn't in a request. So the handoff also keeps your answers in the agent's question boxes, the question before a short "yes" or "the second one", a plan you agreed to, and, if the session was compacted (shortened by the app because it got too long), what the agent's own summary called open. A command that ran in the background gets its result from the app's later report.
-
-When the next session is cut off too, `rescue` carries the task on: if that session worked from a handoff, the requests and notes from the one before stay in the new handoff, marked as such.
-
 ## Supported apps
 
 | App | Reads | Tried with |
@@ -116,7 +122,13 @@ When the next session is cut off too, `rescue` carries the task on: if that sess
 
 Both formats are undocumented and can change. If one can't be read, you still get a handoff from git, and it says what is missing.
 
-The full path (stop, rescue, break a file, resume, finish in a fresh session) was tried for real on Windows: from Claude Code to Claude Code, from Claude Code to OpenCode, and from OpenCode to OpenCode, where the first session was killed in the middle of a step and the second was told only to run `lastleft resume` and carry on. With `setup`, a new Claude Code session (`claude -p`) was told only "Please carry on", and finished the work. The hardest trial cut a task off twice. The third session was told only "carry on", and still wrote the README in German, a wish from the first request, two sessions earlier. The automated tests run on Windows, macOS and Linux with made-up sessions.
+Tried for real on Windows, with a file broken on purpose between the two sessions:
+
+- from Claude Code to Claude Code, from Claude Code to OpenCode, and from OpenCode to OpenCode, where the first session was killed in the middle of a step;
+- with `setup`: a new Claude Code session (`claude -p`) was told only "Please carry on", and finished the work;
+- a task cut off twice: the third session was told only "carry on", and still wrote the README in German, a wish from the first request, two sessions earlier.
+
+The automated tests run on Windows, macOS and Linux with made-up sessions.
 
 ## Privacy
 
@@ -133,6 +145,7 @@ The full path (stop, rescue, break a file, resume, finish in a fresh session) wa
 - Files that git ignores (`node_modules`, `.env`, build output) aren't watched, so a test result can be "confirmed" although one of those changed. Without git, `node_modules` and Python's cache folders aren't watched either.
 - A changed file is only a reason to look again. Saving a file without changing it after a test run also counts, because the log can't tell the difference. The other way round, a file copied in with an old date after the tests isn't noticed.
 - It lists up to 5 requests (always the first and the last), 4 rounds of answers, 60 files, 5 failed commands and 8 other commands, and says how many it left out. It looks for sessions that were started in the project's folder or below it; for one started elsewhere, use `--session`. Work done by subagents is seen through git, not through their logs.
+- `--rerun` refuses when the tests are in a loop or a subshell, depend on a variable, or have a flag that rewrites snapshots. OpenCode doesn't record which shell it used, so on Windows its commands run in PowerShell unless they are clearly written for a Unix shell.
 - Agreed plans were tried with made-up sessions only.
 - If you rewound a Claude Code conversation, requests from the abandoned part can still be listed. Messages you have undone in OpenCode are left out, and the handoff says so.
 
