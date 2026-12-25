@@ -74,6 +74,8 @@ lastleft check            # nothing is run
 lastleft check --rerun    # shows the recorded test command, then runs it again
 ```
 
+`--rerun` runs only the tests, in their folder. Whatever else was on that command line (`git push`, a script that edits files) is left out.
+
 | Command | Does |
 |---|---|
 | `rescue` | Makes a handoff from git and the latest saved session of this folder |
@@ -93,10 +95,12 @@ lastleft check --rerun    # shows the recorded test command, then runs it again
 | The tests passed or failed | no project file changed after that run |
 | A command failed and never succeeded later | no project file changed after it |
 | Branch, last commit, half-finished merge or rebase | git still says so, and it was already so when the session stopped |
-| You asked for something, a command was run | the record in the session log is still there, unchanged |
-| The next step, your notes | never: these are opinions, and are marked that way |
+| You asked for something, you answered a question of the agent, a command was run | the record in the session log is still there, unchanged |
+| The next step, a plan, the agent's own summary, your notes | never: these are opinions, and are marked that way |
 
 It doesn't guess. `npm test | tail` hides the exit code of the tests, so unless the output has a summary line the result is called unknown. The next step is a quote from the end of the agent's last message, not a summary.
+
+Much of what you decide isn't in a request. So the handoff also keeps your answers in the agent's question boxes, the question that a short "yes" or "the second one" replied to, a plan you agreed to, and, if the session was compacted (shortened by the app because it got too long), what the agent's own summary called open. A command that ran in the background gets its result from the app's later report.
 
 When the next session is cut off too, `rescue` carries the task on: if that session worked from a handoff, the requests and notes from the one before stay in the new handoff, marked as such.
 
@@ -127,7 +131,8 @@ The full path (stop, rescue, break a file, resume, finish in a fresh session) wa
 - `setup` works for Claude Code only, and for the folder you start it in (or, with `--user`, everywhere). It looks back at most 7 days and stays silent while another window is at work in the project. When there is something to tell, starting a session takes a few seconds longer. The briefing is kept under 9,000 characters. Scripts that call `claude -p` in the same folder can get it too: set `LASTLEFT_QUIET=1` for those.
 - Files that git ignores (`node_modules`, `.env`, build output) aren't watched, so a test result can be "confirmed" although one of those changed. Without git, `node_modules` and Python's cache folders aren't watched either.
 - A changed file is only a reason to look again. Saving a file without changing it after a test run also counts, because the log can't tell the difference. The other way round, a file copied in with an old date after the tests isn't noticed.
-- It lists up to 5 requests (always the first and the last), 60 files, 5 failed commands and 8 other commands, and says how many it left out. It looks for sessions that were started in the project's folder or below it; for one started elsewhere, use `--session`. Work done by subagents is seen through git, not through their logs.
+- It lists up to 5 requests (always the first and the last), 4 rounds of answers, 60 files, 5 failed commands and 8 other commands, and says how many it left out. It looks for sessions that were started in the project's folder or below it; for one started elsewhere, use `--session`. Work done by subagents is seen through git, not through their logs.
+- `--rerun` can't take tests out of a loop or a subshell; it says so and runs nothing. Plans were tried with made-up sessions only.
 - If you rewound a Claude Code conversation, requests from the abandoned part can still be listed.
 
 ## Similar tools

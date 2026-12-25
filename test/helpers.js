@@ -103,7 +103,7 @@ export async function opencode(w, { v = 2, id = 'ses_made0up1', cwd = w.root, st
     : db.prepare('INSERT INTO part VALUES(?,?,?,?,?,?)').run(`prt_${String(++n).padStart(4, '0')}`, mid, id, t, t, JSON.stringify(p)));
   const tool = (name, input, state) => { const mid = message('assistant', {}); part(mid, 0, v === 2 ? { type: 'tool', id: 'c', name, state: { input, ...state }, time: { created: t, ran: t, completed: t } } : { type: 'tool', callID: 'c', tool: name, state: { input, ...state, time: { start: t, end: t } } }); };
   const s = {
-    id, file, db, get now() { return t; },
+    id, file, db, message, tool, get now() { return t; },
     ask(text) { if (v === 2) message('user', { text }); else part(message('user', {}), 0, { type: 'text', text }); return s; },
     say(text) { part(message('assistant', {}), 0, { type: 'text', text }); return s; },
     shell(command, exit, output) { tool(v === 2 ? 'shell' : 'bash', { command }, { status: 'completed', metadata: { exit }, ...(v === 2 ? { content: [{ type: 'text', text: output }] } : { output }) }); return s; },

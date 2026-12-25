@@ -1,6 +1,6 @@
 {
   "name": "lastleft",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Rescue a coding session that ran out of AI usage: a handoff with evidence, checked again when work resumes. No AI, no network.",
   "type": "module",
   "bin": { "lastleft": "bin/lastleft.js" },

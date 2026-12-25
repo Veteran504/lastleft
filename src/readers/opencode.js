@@ -96,6 +96,7 @@ const stamp = (row) => sha(`${row.type ?? ''}\n${row.data}`);
 export function read(ref) {
   const s = { app, label, id: ref.id, cwd: ref.cwd, file: ref.file, start: null, end: null, events: [], problems: [] };
   let bad = 0, odd = 0, last = 0;
+  const away = new Map();
   using(ref.file, (db) => {
     const v2 = ref.table === 'session_v2';
     const messages = db.rows(v2 ? 'session_message' : 'message', { session_id: ref.id }, v2 ? ['seq'] : ['time_created', 'id']) ?? [];
@@ -120,14 +121,23 @@ export function read(ref) {
         if (t) s.events.push({ type: 'request', text: t, time: at, src: texts[0].src });
         continue;
       }
+      if (kind === 'compaction' && typeof d.summary === 'string' && d.summary.trim()) { s.events.push({ type: 'summary', text: plain(d.summary).trim(), time: at, src: mSrc }); continue; }
+      // A command in the background reports back in a message of its own.
+      if (kind === 'synthetic' && d.metadata?.source === 'shell' && away.has(d.metadata.shellID)) {
+        const e = away.get(d.metadata.shellID), out = String(d.text ?? '').replace(/\s*<\/background-result>\s*$/, ''), n = Number(d.metadata.outputLength) || 0;
+        away.delete(d.metadata.shellID);
+        if (typeof d.metadata.exit === 'number') Object.assign(e, { state: 'done', exit: d.metadata.exit, why: null, ended: at || e.ended, output: plain(n ? out.slice(-n) : '').slice(-TAIL), src: mSrc });
+        continue;
+      }
       if (kind === 'idle' && d.error) { s.last = 'stop'; s.events.push({ type: 'stop', text: plain(d.error.message || d.error.type), limit: d.error.status === 429 || /limit/i.test(d.error.type || ''), time: at, src: mSrc }); continue; }
       if (kind !== 'assistant') continue;
+      if (!v2 && d.summary === true) { const x = mine.find((m) => m.p?.type === 'text' && m.p.text?.trim()); if (x) s.events.push({ type: 'summary', text: plain(x.p.text).trim(), time: at, src: pSrc(x.row) }); continue; }
       for (const { row, p } of mine) {
         if (!p) continue;
         const time = p.time?.completed || p.state?.time?.end || Number(row.time_updated) || at;
         if (p.type === 'text' && typeof p.text === 'string' && p.text.trim()) s.events.push({ type: 'say', text: plain(p.text), time, src: pSrc(row) });
         if (p.type === 'text' && p.text) s.last = 'say'; else if (p.type === 'tool') { s.last = 'tool'; s.tools = (s.tools ?? 0) + 1; if (/\.lastleft[\\/](?:HANDOFF\.md|handoff\.json)$/i.test(p.state?.input?.path ?? p.state?.input?.filePath ?? '')) s.readHandoff = time || s.readHandoff; }
-        if (p.type === 'tool') { try { tool(s, p, time, pSrc(row), ref); } catch (e) { if (!(e instanceof TypeError)) throw e; odd++; } }
+        if (p.type === 'tool') { try { tool(s, p, time, pSrc(row), ref, away); } catch (e) { if (!(e instanceof TypeError)) throw e; odd++; } }
         if (time) s.end = Math.max(s.end ?? 0, time);
       }
       if (!v2 && d.error) s.last = 'stop';
@@ -142,7 +152,7 @@ export function read(ref) {
 }
 
 const str = (x) => (typeof x === 'string' ? x : null);
-function tool(s, p, time, src, ref) {
+function tool(s, p, time, src, ref, away) {
   const name = p.name ?? p.tool, st = p.state ?? {}, i = st.input ?? {}, meta = st.metadata ?? {};
   const cwd = path.resolve(ref.cwd, i.workdir || '.');
   const ok = st.status === 'completed';
@@ -153,13 +163,18 @@ function tool(s, p, time, src, ref) {
     if (ok || st.status === 'error') {
       e.ended = time;
       if (exit !== null) { e.state = 'done'; e.exit = exit; e.why = null; }
-      else if (meta.status === 'running') { e.state = 'background'; e.output = ''; e.why = 'it was sent to the background and its result is not in this record'; }
+      else if (meta.status === 'running') { e.state = 'background'; e.output = ''; e.why = 'it was sent to the background and its result is not in this record'; if (meta.shellID) away.set(meta.shellID, e); }
       else { e.state = ok ? 'cut' : 'refused'; e.why = ok ? 'the record has no exit code' : 'it did not run or gave no exit code'; }
     }
     s.events.push(e);
     return;
   }
   if (!ok) return;
+  if (name === 'question' && Array.isArray(i.questions) && Array.isArray(meta.answers)) {
+    const pairs = i.questions.map((q, n) => ({ q: plain(q?.question), a: plain([].concat(meta.answers[n] ?? []).join(', ')) })).filter((x) => x.a);
+    if (pairs.length) s.events.push({ type: 'answer', pairs, time, src });
+    return;
+  }
   const file = i.path ?? i.filePath;
   if ((name === 'edit' || name === 'write') && typeof file === 'string') s.events.push({ type: 'edit', file: path.resolve(cwd, file), text: str(name === 'write' ? i.content : i.newString), by: 'the agent', time, src });
   else if (name === 'multiedit' && typeof file === 'string') s.events.push({ type: 'edit', file: path.resolve(cwd, file), text: (i.edits ?? []).map((x) => x.newString ?? '').join('\n'), by: 'the agent', time, src });

@@ -4,11 +4,11 @@ import path from 'node:path';
 import { inside, list, norm, plain, plural, realOr, sha, slash, time } from './util.js';
 import { redact } from './redact.js';
 import { gitState, hashFiles, modified, snapshot, statusWord } from './git.js';
-import { analyse, core, covers, essence, isProbe, provesSuccess, segments, testOutcome, workFolder } from './commands.js';
+import { analyse, core, covers, display, essence, isProbe, provesSuccess, removes, segments, testOutcome, testsOnly, workFolder } from './commands.js';
 import { readerFor } from './readers/index.js';
 
 export const FORMAT = 1;
-const MAX = { requests: 5, request: 4000, files: 60, commands: 8, errors: 5, quote: 700 };
+const MAX = { requests: 5, request: 4000, answers: 4, files: 60, commands: 8, errors: 5, quote: 700, plan: 4000 };
 
 const lineHash = (l) => sha(l.trim()).slice(0, 16);
 /** Looks for an edit's lines in a file. The first and last may be parts of longer lines, so the whole line is what gets remembered. */
@@ -33,11 +33,50 @@ function choose(requests, max) {
   return requests.filter((e) => keep.has(e));
 }
 
+const GO_ON = String.raw`(?:carry(?:ing)? on|continue(?! button)|go on|go ahead|pick(?:ing)? (?:it |this )?up|keep going|proceed|do the next step|resume(?= (?:the )?(?:work|task|session)|\W*$)|weiter|mach\w* .{0,12}weiter|weitermachen|fortsetzen|contin[u\u00fa]a\w*|sigue|reprends|riprendi)\b`;
+/** Does this request ask to go on with the work? Only if it opens with that, or is hardly more than that; not when it quotes a label. */
+export function carriesOn(text) {
+  const t = text.replace(/["\u201c\u201d\u00ab\u00bb`][^"\u201c\u201d\u00ab\u00bb`]*["\u201c\u201d\u00ab\u00bb`]/g, ' ').trim();
+  return new RegExp(`^\\W*(?:(?:yes|ok|okay|please|now|so|let'?s|can you|could you|just|and|then|bitte|ja)\\W+){0,3}${GO_ON}`, 'i').test(t) || (t.length <= 45 && new RegExp(`\\b${GO_ON}|\\bleft off\\b`, 'i').test(t));
+}
+const ONLY_ON = new RegExp(`^\\W*(?:\\w+\\W+){0,2}${GO_ON}(?:\\W+(?:working|with (?:it|that|this|the work|your work)|from (?:there|here)|(?:from )?where you left off|please|now|then))*\\W*$`, 'i');
+/** What a short answer such as "yes" or "the second one" answered: the end of the agent's message before it, from its first question on. */
+function repliedTo(e, events) {
+  if (e.text.length > 160 || ONLY_ON.test(e.text)) return null;
+  const say = events.slice(0, events.indexOf(e)).findLast((x) => x.type === 'say' || x.type === 'request');
+  if (say?.type !== 'say') return null;
+  const parts = say.text.trim().split(/\n\s*\n/), i = parts.findIndex((t) => t.includes('?'));
+  if (i >= 0) return cutTo(parts.slice(i).join('\n\n'), 3000);
+  return /\b(?:tell me|let me know|say|choose|pick|reply|answer)\b/i.test(say.text.slice(-1500)) ? endOf(say.text, 1500) : null;
+}
+/** The last paragraphs of a text, as many as fit. */
+function endOf(t, max) {
+  const parts = t.trim().split(/\n\s*\n/);
+  let text = parts.pop();
+  while (parts.length && text.length + parts.at(-1).length < max) text = `${parts.pop()}\n\n${text}`;
+  return text.length > max ? `[...] ${text.slice(-max)}` : text;
+}
+const OPEN = /\b(?:pending|current work|next (?:steps?|moves?)|work state|active|blocked|remaining|left to do|to.?do|open (?:tasks?|items?|questions?)|unfinished|in progress)\b/i;
+/** From the summary an app makes when a session gets too long: the parts about what is open. Without such headings, its end. */
+function openParts(text) {
+  const t = text.replace(/\n+(?:If you need specific details from before compaction|(?:Please )?continue the conversation from where)[\s\S]*$/i, '').trim();
+  const out = [];
+  let depth = 0;
+  for (const l of t.split('\n')) {
+    const h = /^(#{1,5})\s+(.+)$/.exec(l) ?? /^()\d{1,2}\.\s+(\*{0,2}[A-Z][\w /&-]{3,40}\*{0,2}:?)\s*$/.exec(l) ?? /^()(\*\*[^*]{3,40}\*\*:?)\s*$/.exec(l);
+    if (h) { const d = h[1].length || 9; if (OPEN.test(h[2])) depth ||= d; else if (d <= depth) depth = 0; }
+    if (depth) out.push(l);
+  }
+  const hit = out.join('\n').trim();
+  return hit.length > 40 ? hit : endOf(t, 1200);
+}
+
 export function build({ project, session, notes = [], problems = [], live = false, prior = null, now = Date.now() }) {
   const statements = [];
   const add = (kind, text, source, check, extra = {}) => statements.push({ id: `S${statements.length + 1}`, kind, text, source, check, ...extra });
   const from = (e) => ({ ...e.src, text: readerFor(session.app).where(e.src), time: e.time });
-  const events = session?.events ?? [];
+  const events = withRemovals(session?.events ?? []);
+  const after = (e) => { const later = events.slice(events.indexOf(e) + 1), n = (type) => later.filter((x) => x.type === type).length; return [n('command') && plural(n('command'), 'command'), n('edit') && plural(n('edit'), 'edit')].filter(Boolean).join(' and '); };
   const pick = (type) => events.filter((e) => e.type === type);
 
   // --- what was asked ---
@@ -45,10 +84,13 @@ export function build({ project, session, notes = [], problems = [], live = fals
     const requests = pick('request'), shown = choose(requests, MAX.requests);
     // A session that went on from an earlier handoff often holds only "carry on". The task is in the one before.
     for (const p of prior?.requests ?? []) statements.push({ ...p, id: `S${statements.length + 1}` });
-    shown.forEach((e) => add('request', e === requests.at(-1) ? 'The last request' : e === requests[0] ? 'The first request of the session' : 'An earlier request', from(e), { type: 'log' }, { quote: cutTo(e.text, MAX.request), time: e.time, of: session.id }));
+    shown.forEach((e) => add('request', e === requests.at(-1) ? 'The last request' : e === requests[0] ? 'The first request of the session' : 'An earlier request', from(e), { type: 'log' }, { quote: cutTo(e.text, MAX.request), time: e.time, of: session.id, reply: repliedTo(e, events) }));
     if (shown.length < requests.length) problems.push(`${plural(requests.length - shown.length, 'more request')} in the session ${requests.length - shown.length === 1 ? 'is' : 'are'} not listed`);
-    const stop = pick('stop').at(-1), after = stop ? events.slice(events.indexOf(stop) + 1).some((e) => e.type === 'say' || e.type === 'command') : true;
-    const text = `The session's last activity was ${time(session.end)}${stop && !after ? `, and it ended with this message: "${stop.text.split('\n')[0].slice(0, 200)}"` : ''}`;
+    const asked = pick('answer');
+    for (const e of asked.slice(-MAX.answers)) add('answer', plural(e.pairs.length, "The user's answer to a question of the agent", `The user's answers to ${e.pairs.length} questions of the agent`).replace(/^\d+ /, ''), from(e), { type: 'log' }, { quote: cutTo(e.pairs.map(({ q, a }) => `${q}\n→ ${a}`).join('\n'), MAX.request), time: e.time, of: session.id });
+    if (asked.length > MAX.answers) problems.push(`${plural(asked.length - MAX.answers, 'earlier round')} of answers to the agent's questions ${asked.length - MAX.answers === 1 ? 'is' : 'are'} not listed`);
+    const stop = pick('stop').at(-1), more = stop ? events.slice(events.indexOf(stop) + 1).some((e) => e.type === 'say' || e.type === 'command') : true;
+    const text = `The session's last activity was ${time(session.end)}${stop && !more ? `, and it ended with this message: "${stop.text.split('\n')[0].slice(0, 200)}"` : ''}`;
     add('session', live ? `This was written from inside the session, ${time(now)}` : text, { app: session.app, text: `${session.label} session ${session.id}` }, { type: 'session', app: session.app, mark: session.mark, live });
     if (prior) add('session', `This session ${prior.read ? 'went on from the handoff' : prior.sure === false ? 'was given the briefing, and perhaps worked on something else,' : 'was given the briefing'} of ${prior.session.label} session ${prior.session.id}, last active ${time(prior.session.end)}`, { text: 'the handoff before this one' }, { type: 'opinion', why: 'what the earlier session did is known only from its own handoff' });
     if (!requests.length) problems.push('no request from you was found in the session');
@@ -59,6 +101,9 @@ export function build({ project, session, notes = [], problems = [], live = fals
   if (session) {
     const step = nextStep(events);
     if (step) add('next', `${step.stated ? "The agent's last stated next step" : 'No next step was recognised. The last thing the agent said'}${step.since ? ` (${step.since} came after it)` : ''}`, from(step.event), { type: 'opinion', log: true }, { quote: step.text });
+    const plan = pick('plan').findLast((e) => e.text && e.agreed !== false), sum = pick('summary').at(-1);
+    if (plan) add('plan', `The plan the agent presented ${time(plan.time)}, ${plan.agreed ? 'and the user agreed to' : 'with no answer in the record'}`, from(plan), { type: 'opinion', log: true, why: 'how much of a plan is done is not recorded' }, { quote: cutTo(plan.text, MAX.plan), time: plan.time, of: session.id, agreed: plan.agreed });
+    if (sum) add('summary', `The agent's own summary, ${time(sum.time)}, when the session had become too long; what was open then${after(sum) ? ` (${after(sum)} came after it)` : ''}`, from(sum), { type: 'opinion', log: true, why: "the agent's own words, not facts" }, { quote: cutTo(openParts(sum.text), 3000) });
     const todo = openTodos(pick('todo'));
     if (todo.open.length) add('next', `Still open on the agent's own to-do list (${plural(todo.open.length, 'item')})`, from(todo.event), { type: 'opinion', log: true }, { quote: todo.open.map((t) => `- ${t}`).join('\n') });
   }
@@ -97,7 +142,7 @@ export function build({ project, session, notes = [], problems = [], live = fals
   const hashes = hashFiles(project.root, listed.map((f) => f.rel), project.git);
   for (const f of listed) {
     const abs = path.resolve(project.root, f.rel), hash = hashes[f.rel], bits = [];
-    if (f.last) bits.push(`edited by ${f.last.by} ${time(f.last.time)}`); else if (prior?.files.has(f.rel)) bits.push('edited in the session before');
+    if (f.last) bits.push(`${f.last.deleted ? 'deleted' : 'edited'} by ${f.last.by} ${time(f.last.time)}`); else if (prior?.files.has(f.rel)) bits.push('edited in the session before');
     const lead = [f.rel, bits.join('; ')].filter(Boolean).join(': ');
     const word = statusWord(state?.files.get(f.rel));
     if (word) bits.push(/^[0-9a-f]+\+/.test(hash ?? '') ? 'a submodule with uncommitted changes inside' : word); else if (hash === null) bits.push('no longer there'); else if (project.git && f.last && !path.isAbsolute(f.rel)) bits.push('no uncommitted changes');
@@ -136,10 +181,11 @@ export function build({ project, session, notes = [], problems = [], live = fals
     // A deleted file has no time. Unless the session shows it went before this command, nobody can tell.
     const before = new Set(events.slice(0, at).filter((e) => e.type === 'edit').map((e) => relOf(e.file)));
     for (const [f, st] of state?.files ?? []) if (st.includes('D') && !before.has(f) && !files.has(f)) gone.add(f);
-    for (const f of listed) if (f.last && hashes[f.rel] === null && !path.isAbsolute(f.rel) && !files.has(f.rel)) gone.add(f.rel);
+    for (const f of listed) if (f.last && !(f.last.deleted && events.indexOf(f.last) < at) && hashes[f.rel] === null && !path.isAbsolute(f.rel) && !files.has(f.rel)) gone.add(f.rel);
     return [...files].filter((f) => f !== '.lastleft' && !f.startsWith('.lastleft/')).sort();
   };
-  const result = (kind, text, c, outcome, quote) => add(kind, text, from(c), { type: 'result', command: c.command, cwd: slash(path.relative(root, realOr(c.start)) || '.'), shell: c.shell, outcome, exit: c.exit, changed: changedAfter(c), gone: [...gone] }, { quote, command: c.command });
+  const seen = (c) => { const t = analyse(c.command).isTest ? testsOnly(c.command, c.shell) : null; return t?.tests ?? display(c.command); };
+  const result = (kind, text, c, outcome, quote) => add(kind, text, from(c), { type: 'result', command: c.command, cwd: slash(path.relative(root, realOr(c.start)) || '.'), shell: c.shell, outcome, exit: c.exit, changed: changedAfter(c), gone: [...gone] }, { quote, command: c.command, show: seen(c) });
   const folder = (c) => slash(path.relative(root, realOr(c.cwd))), where = (c) => (folder(c) ? ` in ${folder(c)}` : '');
   const tests = commands.filter((c) => analyse(c.command).isTest), shownTests = new Set();
   // In a repository of several packages every folder has its own last run.
@@ -171,17 +217,17 @@ export function build({ project, session, notes = [], problems = [], live = fals
   const failed = [...open.values()].map((f) => f.c).filter((c) => !shownTests.has(c));
   if (failed.length > MAX.errors) problems.push(`${plural(failed.length - MAX.errors, 'earlier failed command')} ${failed.length - MAX.errors === 1 ? 'is' : 'are'} not listed`);
   for (const c of failed.slice(-MAX.errors)) result('error', `A command${where(c)} failed ${time(c.ended ?? c.time)} ${analyse(c.command).isTest ? `(${testOutcome(c).why})` : `with exit code ${c.exit}`} and was not clearly seen to succeed later`, c, 'failed', lastLines(c.output));
-  for (const c of all.filter((x) => x.state === 'open').slice(-2)) add('error', 'A command was started and no result was recorded; the session stopped first', from(c), { type: 'opinion', log: true, why: 'whether it finished is unknown' }, { command: c.command });
+  for (const c of all.filter((x) => x.state === 'open').slice(-2)) add('error', 'A command was started and no result was recorded; the session stopped first', from(c), { type: 'opinion', log: true, why: 'whether it finished is unknown' }, { command: c.command, show: display(c.command) });
   const shown = new Set([...shownTests, ...failed]);
   for (const c of all.filter((x) => !shown.has(x) && x.state !== 'open').slice(-MAX.commands)) {
     const how = c.state === 'done' ? (c.exit === null ? `finished (${c.why})` : `ended with exit code ${c.exit}`) : `has no known result: ${c.why}`;
-    add('command', `Run ${time(c.time)}${here(c) ? where(c) : ` in another folder, ${c.cwd}`}; it ${how}`, from(c), { type: 'log' }, { command: c.command });
+    add('command', `Run ${time(c.time)}${here(c) ? where(c) : ` in another folder, ${c.cwd}`}; it ${how}`, from(c), { type: 'log' }, { command: c.command, show: display(c.command) });
   }
 
   problems.push(...(session?.problems ?? []));
   for (const s of statements) {
     s.text = redact(plain(s.text));
-    if (s.quote) s.quote = redact(plain(s.quote));
+    for (const k of ['quote', 'reply', 'show']) if (s[k]) s[k] = redact(plain(s[k])); else delete s[k];
     if (s.command) { const r = redact(plain(s.command)); if (s.check.type === 'result') { s.check.command = r; s.check.partial = r !== s.command; } s.command = r; }
   }
   return {
@@ -198,16 +244,27 @@ const NEXT = /^\W*(?:the\s+)?(?:next(?!\.?js\b)(?:\s+(?:steps?|up|i|we|is|comes)
 export function nextStep(events) {
   const e = events.findLast((x) => x.type === 'say');
   if (!e) return null;
-  const later = events.slice(events.indexOf(e) + 1), commands = later.filter((x) => x.type === 'command').length, edits = later.filter((x) => x.type === 'edit').length;
+  const later = events.slice(events.indexOf(e) + 1).filter((x) => x.type !== 'summary'), commands = later.filter((x) => x.type === 'command').length, edits = later.filter((x) => x.type === 'edit').length;
   const since = [commands && plural(commands, 'command'), edits && plural(edits, 'edit')].filter(Boolean).join(' and ') || null;
   const lines = e.text.trim().split('\n');
   const i = lines.findIndex((l) => { const t = l.replace(/\u2019/g, "'"); return NEXT.test(t) && !/\b(?:if|when|whenever|once|unless)\b[^.]*\bi(?:'ll| will)\b|\b(?:tell|let) me (?:know|if)\b/i.test(t); });
   if (i >= 0) return { event: e, stated: true, since, text: cutTo(lines.slice(i).join('\n').trim(), 1200) };
-  // The last paragraphs, as many as fit
-  const parts = e.text.trim().split(/\n\s*\n/);
-  let text = parts.pop();
-  while (parts.length && text.length + parts.at(-1).length < 700) text = `${parts.pop()}\n\n${text}`;
-  return { event: e, stated: false, since, text: cutTo(text, 1200) };
+  return { event: e, stated: false, since, text: cutTo(endOf(e.text, 700), 1200) };
+}
+/** Adds a "deleted" entry where a command took away a file the session had edited, if that file is really gone. */
+function withRemovals(events) {
+  const edited = new Map(), out = [];
+  for (const e of events) {
+    out.push(e);
+    if (e.type === 'edit') edited.set(norm(e.file), e.file);
+    if (e.type !== 'command' || e.state !== 'done' || !edited.size || !/\b(?:rm|rmdir|unlink|del|erase|rd|ri|Remove-Item|mv|move|mi|ren)\b/i.test(e.command)) continue;
+    for (const gone of removes(e.command, workFolder(e.command, e.cwd))) for (const [k, file] of edited) {
+      if (!inside(gone.file, file) || fs.existsSync(file)) continue;
+      edited.delete(k);
+      out.splice(gone.late ? out.length : out.lastIndexOf(e), 0, { type: 'edit', file, text: null, by: 'a command', deleted: true, time: e.ended ?? e.time, src: e.src });
+    }
+  }
+  return out;
 }
 function openTodos(events) {
   let items = new Map();

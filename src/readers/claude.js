@@ -91,6 +91,20 @@ export function open(idOrPath, env) {
 const textOf = (content) => (typeof content === 'string' ? content
   : Array.isArray(content) ? content.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n') : '');
 
+/** The user's choices in a question box of the agent: [{q, a}] */
+function answers(r, content) {
+  if (r.answers && typeof r.answers === 'object') return Object.entries(r.answers).map(([q, a]) => ({ q, a: [].concat(a).join(', ') + (r.annotations?.[q]?.notes ? ` (${r.annotations[q].notes})` : '') }));
+  return [...textOf(content).matchAll(/"((?:[^"\\]|\\.)+)"\s*=\s*"((?:[^"\\]|\\.)*)"/g)].map((m) => ({ q: m[1], a: m[2] }));
+}
+/** A finished background command, from the message Claude Code puts into the log: {id, exit} or null. */
+function background(d) {
+  if (d.isSidechain) return null;
+  const t = d.type === 'queue-operation' ? d.content : d.type === 'attachment' ? (d.attachment?.commandMode === 'task-notification' ? textOf(d.attachment.prompt) : null) : d.type === 'user' && d.origin?.kind === 'task-notification' ? textOf(d.message?.content) : null;
+  if (typeof t !== 'string' || !t.startsWith('<task-notification>')) return null;
+  const id = /<tool-use-id>([^<]+)<\/tool-use-id>/.exec(t)?.[1], end = /<summary>Background command [\s\S]*\b(?:completed \(exit code (\d+)\)|failed with exit code (\d+))\s*<\/summary>/.exec(t);
+  return id && end ? { id, exit: Number(end[1] ?? end[2]) } : null;
+}
+
 /** Commands of Claude Code itself: they ask nothing of the agent. */
 const BUILT_IN = new Set('add-dir agents bug clear color compact config context copy cost desktop doctor effort exit export extra-usage fast feedback fork help hooks ide insights install-github-app keybindings login logout mcp memory mobile model output-style passes permissions plugin plugins privacy-settings quit release-notes reload-plugins remote-control rename resume rewind sandbox skills stats status statusline tag tasks terminal-setup theme todos upgrade usage vim voice'.split(' '));
 /** The words a person typed in this record, or null when it isn't a request from them. */
@@ -122,7 +136,7 @@ const SHELLS = { Bash: 'bash', PowerShell: 'powershell' };
 
 export function read(ref) {
   const s = { app, label, id: ref.id, cwd: ref.cwd, file: ref.file, start: null, end: null, events: [], problems: [] };
-  const open = new Map();
+  const open = new Map(), away = new Map();
   let lineNo = 0, bad = 0, odd = 0, known = 0, cut = false, end = 0;
   const add = (e, d, buf, offset) => s.events.push({
     ...e, time: Date.parse(d.timestamp) || null,
@@ -137,6 +151,11 @@ export function read(ref) {
     lineNo++; end = offset + buf.length + (complete ? 1 : 0);
     const d = parse(buf);
     if (!d) { if (complete) bad++; else { cut = true; end = offset; } return; }
+    const done = background(d), waiting = done && away.get(done.id);
+    if (waiting) {
+      away.delete(done.id);
+      Object.assign(waiting, { state: 'done', exit: done.exit, why: null, ended: Date.parse(d.timestamp) || waiting.ended, src: { app, file: ref.file, line: lineNo, offset, length: buf.length, sha: sha(buf) } });
+    }
     if (!['user', 'assistant', 'system', 'attachment'].includes(d.type)) return;
     known++;
     const t = Date.parse(d.timestamp);
@@ -144,6 +163,7 @@ export function read(ref) {
     if (t) { s.start ??= t; if (d.type === 'user' || d.type === 'assistant') s.end = Math.max(s.end ?? 0, t); }
     const cwd = typeof d.cwd === 'string' ? d.cwd : ref.cwd || '.';
     if (d.type === 'user' && !d.isSidechain && /^\[Request interrupted/.test(textOf(d.message?.content).trim())) { s.last = 'esc'; return; }
+    if (d.isCompactSummary && !d.isSidechain) { const t = plain(textOf(d.message?.content)).trim(); if (t) add({ type: 'summary', text: t }, d, buf, offset); return; }
     const ask = requestText(d);
     if (ask) { s.last = 'request'; add({ type: 'request', text: ask }, d, buf, offset); return; }
     if (d.type === 'system') { if (d.bashEditDiff) shellEdits(d.bashEditDiff, cwd, d, buf, offset); return; }
@@ -161,6 +181,8 @@ export function read(ref) {
           open.set(b.id, { event: s.events.at(-1) });
         } else if (EDITS.has(b.name)) open.set(b.id, { edit: { file: i.file_path || i.notebook_path, text: editText(b.name, i) } });
         else if (b.name === 'TodoWrite' && Array.isArray(i.todos)) add({ type: 'todo', all: i.todos.map((x) => ({ text: plain(x?.content), done: x?.status === 'completed' })) }, d, buf, offset);
+        else if (b.name === 'AskUserQuestion') open.set(b.id, { asked: true });
+        else if (b.name === 'ExitPlanMode') { add({ type: 'plan', text: plain(i.plan), agreed: null }, d, buf, offset); open.set(b.id, { plan: s.events.at(-1) }); }
         else if (b.name === 'TaskCreate' && i.subject) open.set(b.id, { task: plain(i.subject) });
         else if (b.name === 'TaskUpdate' && i.taskId && i.status) add({ type: 'todo', id: String(i.taskId), done: i.status === 'completed' || i.status === 'deleted' }, d, buf, offset);
       }
@@ -172,9 +194,15 @@ export function read(ref) {
       const o = open.get(b.tool_use_id), r = d.toolUseResult && typeof d.toolUseResult === 'object' ? d.toolUseResult : {};
       open.delete(b.tool_use_id);
       if (r.bashEditDiff) shellEdits(r.bashEditDiff, cwd, d, buf, offset);
+      // Turned down, with a word on what to do instead: that is a request.
+      const said = b.is_error && /\bthe user said:\s*([\s\S]+)$/.exec(textOf(b.content))?.[1]?.trim();
+      if (said) add({ type: 'request', text: plain(said) }, d, buf, offset);
       if (!o) continue;
+      if (o.asked) { const pairs = b.is_error ? [] : answers(r, b.content).map(({ q, a }) => ({ q: plain(q), a: plain(a) })); if (pairs.length) add({ type: 'answer', pairs }, d, buf, offset); continue; }
+      if (o.plan) { o.plan.agreed = !b.is_error; if (!o.plan.text && typeof r.plan === 'string') o.plan.text = plain(r.plan); continue; }
       if (o.edit) { if (!b.is_error && o.edit.file) add({ type: 'edit', file: path.resolve(cwd, o.edit.file), text: o.edit.text, by: 'the agent' }, d, buf, offset); continue; }
       if (o.task) { const id = r.task?.id ?? /#(\d+)/.exec(textOf(b.content))?.[1]; add({ type: 'todo', id: String(id ?? o.task), text: o.task, done: false }, d, buf, offset); continue; }
+      if (r.backgroundTaskId) away.set(b.tool_use_id, o.event);
       finish(o.event, b, r, d, { app, file: ref.file, line: lineNo, offset, length: buf.length, sha: sha(buf) });
     }
   };

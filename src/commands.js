@@ -142,6 +142,41 @@ export const isProbe = (cmd) => {
   });
 };
 
+const CD = /^(?:cd|pushd|Set-Location)(?=\s)/, join = (segs) => segs.map((s, i) => `${s.text}${i === segs.length - 1 ? '' : /[;\n]/.test(s.sep) || !s.sep ? '; ' : ` ${s.sep} `}`).join('');
+const tidy = (t) => t.replace(/<<-?\s*(['"]?)[A-Za-z_]\w*\1/g, '<<...');
+/** A command line as a reader wants to see it: without the leading `cd` (the folder is named anyway) and the text of heredocs. */
+export function display(cmd) {
+  const segs = segments(cmd), first = segs.findIndex((s) => !CD.test(s.text));
+  return first < 0 ? cmd.trim() : join(segs.slice(first).map((s) => ({ ...s, text: tidy(s.text) })));
+}
+const ENTER = /^(?:cd|pushd|Set-Location|export|set|source|\.|\$env:\w+)(?=[\s=])|^\w+=(?:"[^"]*"|'[^']*'|\S*)$/;
+/** Only the test runs of a command line, with what they need: the folder and the settings. The rest of the line may have edited, committed or pushed.
+ *  null when the tests are inside a loop, a subshell or the like and can't be taken out. */
+export function testsOnly(cmd, shell) {
+  const all = segments(cmd), last = all.findLastIndex((s) => isTestSegment(s.text));
+  if (last < 0) return null;
+  const keep = all.slice(0, last + 1).map((s, i) => ({ ...s, test: isTestSegment(s.text), fed: i > 0 && all[i - 1].sep === '|' })).filter((s) => s.test || (ENTER.test(s.text) && s.sep !== '|' && s.sep !== '||'));
+  const odd = (t) => /^(?:[({!]|(?:do|then|else|elif|if|while|until|for|case|function)\b)|<<|[)}]$/.test(t) && !/\([^()]*\)$/.test(t);
+  if (keep.some((s) => s.test && (s.fed || odd(s.text)))) return null;
+  const clean = (t) => t.replace(/\s+\d?>&\d(?=\s|$)/g, '').trim(), tests = keep.filter((s) => s.test).map((s) => clean(s.text));
+  // Windows PowerShell has no &&.
+  return { command: keep.map((s) => clean(s.text)).join(shell === 'powershell' ? '; ' : ' && '), tests: tests.join(' && '), rest: core(all).some((s) => !isTestSegment(s.text)) };
+}
+
+/** Paths that a command line deletes or moves away: {file, late}, late if that came after its tests. Wildcards and variables are left out. */
+export function removes(cmd, cwd) {
+  const out = [], segs = segments(cmd), tests = segs.findLastIndex((s) => isTestSegment(s.text));
+  for (const [i, s] of segs.entries()) {
+    const m = /^(?:(?:sudo|command)\s+)?(rm|rmdir|unlink|del|erase|rd|ri|Remove-Item|mv|move|mi|ren|Move-Item|git\s+rm|git\s+mv)\s+(.+)$/s.exec(strip(s.text));
+    if (!m) continue;
+    const words = [...m[2].matchAll(/"([^"]*)"|'([^']*)'|((?:\\.|[^\s"'\\]|\\)+)/g)].map((w) => w[1] ?? w[2] ?? w[3]).filter((w) => w && !/^-|[*?$`%[\]{}<>]/.test(w));
+    if (/mv|move|mi$|ren/i.test(m[1])) words.pop();
+    for (const w of words) out.push({ file: path.resolve(cwd, fromBash(w)), late: tests >= 0 && i > tests });
+  }
+  return out;
+}
+
+const fromBash = (p) => (process.platform === 'win32' ? p.replace(/^\/([a-z])(?=\/|$)/i, '$1:/') : p);
 /** The folder a command line really worked in: a plain leading `cd folder` counts. */
 export function workFolder(cmd, cwd) {
   let dir = cwd;
@@ -149,7 +184,7 @@ export function workFolder(cmd, cwd) {
     const m = /^(?:cd|pushd|Set-Location)\s+(?:"([^"]+)"|'([^']+)'|([^\s"']+))$/.exec(s.text), to = m && (m[1] ?? m[2] ?? m[3]);
     if (!to) break;
     if (/[$`~*]|^-/.test(to)) return dir;
-    dir = path.resolve(dir, process.platform === 'win32' ? to.replace(/^\/([a-z])(?=\/|$)/i, '$1:/') : to);
+    dir = path.resolve(dir, fromBash(to));
   }
   return dir;
 }

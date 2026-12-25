@@ -5,7 +5,7 @@ import { plain, plural, realOr, slash, time, UserError, writeFileSafe } from './
 import { changeSettings, cutOff, HOOK_LIMIT, isRunning, reasonToBrief, settingsFile, SINCE } from './auto.js';
 import { DIR, excludeFromGit, isIgnored, openProject } from './git.js';
 import { findSessions, isCurrent, openSession, prepare, readerFor } from './readers/index.js';
-import { build, FORMAT, nextStep } from './build.js';
+import { build, carriesOn, FORMAT, nextStep } from './build.js';
 import { bare, segments } from './commands.js';
 import { check, rerun } from './check.js';
 import { redact } from './redact.js';
@@ -31,7 +31,8 @@ Options for rescue and save
   --note <text>        (save) Anything else; can be repeated
 
 Options for check and resume
-  --rerun              Show the recorded test command, then run it again
+  --rerun              Show the recorded test command, then run it again; nothing else
+                       from that command line is run
   --rerun=<S12>        The same for one statement, by its number
   --timeout <seconds>  Time limit for a command that is run again (600)
   --full               (resume) The whole briefing, however long; normally at most 9,000 characters
@@ -168,12 +169,6 @@ const isSound = (h) => h?.tool === 'lastleft' && h.format === FORMAT && h.projec
 function readSound(file) { try { const h = JSON.parse(fs.readFileSync(file, 'utf8')); return isSound(h) ? h : null; } catch { return null; } }
 
 const RESUME = /^(?:node(?:\.exe)?\s+)?(?:"(?:[^"]*[\\/])?lastleft(?:\.js)?"|'(?:[^']*[\\/])?lastleft(?:\.js)?'|(?:\S*[\\/])?lastleft(?:\.js)?)\s+(?:resume|check)(?=\s|$)/;
-const GO_ON = String.raw`(?:carry(?:ing)? on|continue(?! button)|go on|go ahead|pick(?:ing)? (?:it |this )?up|keep going|proceed|do the next step|resume(?= (?:the )?(?:work|task|session)|\W*$)|weiter|mach\w* .{0,12}weiter|weitermachen|fortsetzen|contin[u\u00fa]a\w*|sigue|reprends|riprendi)\b`;
-/** Does this request ask to go on with the work? Only if it opens with that, or is hardly more than that; not when it quotes a label. */
-function carriesOn(text) {
-  const t = text.replace(/["\u201c\u201d\u00ab\u00bb`][^"\u201c\u201d\u00ab\u00bb`]*["\u201c\u201d\u00ab\u00bb`]/g, ' ').trim();
-  return new RegExp(`^\\W*(?:(?:yes|ok|okay|please|now|so|let'?s|can you|could you|just|and|then|bitte|ja)\\W+){0,3}${GO_ON}`, 'i').test(t) || (t.length <= 45 && new RegExp(`\\b${GO_ON}|\\bleft off\\b`, 'i').test(t));
-}
 const HANDOFF = /\.lastleft[\\/](?:HANDOFF\.md|handoff\.json)/i;
 /** The handoff this session went on from, if it did: that session, its requests, notes and files. */
 function before(folder, now, session, root) {
@@ -197,8 +192,9 @@ function before(folder, now, session, root) {
   }
   const label = `From the session before${sure ? '' : ', perhaps unrelated'} (${old.session.label}, ${time(old.session.end)}): `;
   // Something unsure is passed on once, not from session to session.
-  const requests = old.statements.filter((s) => s.kind === 'request' && s.of !== session.id && (sure || !s.prior)).map((s) => (s.prior ? s : { ...s, prior: true, text: label + s.text.slice(0, 1).toLowerCase() + s.text.slice(1) }));
-  return { session: old.session, read: by > 0 && sure, sure, requests: requests.length > 4 ? [requests[0], ...requests.slice(-3)] : requests, notes: sure ? old.statements.filter((s) => s.note).map((s) => s.note) : [],
+  const carried = old.statements.filter((s) => (s.kind === 'request' || s.kind === 'answer' || (s.kind === 'plan' && s.agreed)) && s.of !== session.id && (sure || !s.prior)).map((s) => (s.prior ? s : { ...s, prior: true, text: label + s.text.slice(0, 1).toLowerCase() + s.text.slice(1) }));
+  const requests = carried.filter((s) => s.kind === 'request');
+  return { session: old.session, read: by > 0 && sure, sure, requests: [...(requests.length > 4 ? [requests[0], ...requests.slice(-3)] : requests), ...carried.filter((s) => s.kind === 'answer').slice(-3), ...carried.filter((s) => s.kind === 'plan').slice(-1)], notes: sure ? old.statements.filter((s) => s.note).map((s) => s.note) : [],
     files: new Set(sure ? [...(Array.isArray(old.priorFiles) ? old.priorFiles : []), ...old.statements.filter((s) => s.kind === 'file' && s.path && /: edited /.test(s.text)).map((s) => s.path)] : []) };
 }
 
@@ -258,7 +254,7 @@ function verify(cmd, o, project, { env, out, err }) {
   const c = counts(results), code = c.changed ? 1 : 0;
   if (o.json) {
     const by = new Map(results.map((r) => [r.id, r]));
-    out(JSON.stringify({ created: h.created, session: h.session, counts: c, statements: h.statements.map(({ id, kind, text, quote, command, source }) => ({ id, kind, text, quote, command, source: source.text, ...by.get(id) })), problems: [...h.problems, ...extra] }, null, 2));
+    out(JSON.stringify({ created: h.created, session: h.session, counts: c, statements: h.statements.map(({ id, kind, text, quote, reply, command, source }) => ({ id, kind, text, quote, reply, command, source: source.text, ...by.get(id) })), problems: [...h.problems, ...extra] }, null, 2));
   } else if (cmd === 'check') {
     out(checkText(h, results, process.stdout.isTTY && !env.NO_COLOR));
     for (const p of extra) out(`Note: ${p}`);

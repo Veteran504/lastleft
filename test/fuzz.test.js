@@ -31,7 +31,9 @@ test('scrambled Claude Code sessions', async () => {
   w.write('a.js', 'one\n');
   const s = claude(w).ask('do it').say('Next, I will:\n- a').bash('cd x && npm test | tail', { exit: 1, output: '# fail 1', bashEditDiff: { changedFiles: [path.join(w.root, 'a.js')], files: [{ filePath: path.join(w.root, 'a.js') }] } }).edit('a.js', 'one', 'two');
   s.use('TodoWrite', { todos: [{ content: 'x', status: 'pending' }] }); s.result(s.use('TaskCreate', { subject: 'q' }), 'Task #4', { result: { task: { id: 4 } } }); s.use('TaskUpdate', { taskId: 4, status: 'completed' }); s.use('Read', { file_path: 'x' });
-  s.rec('attachment', { attachment: { type: 'queued_command', commandMode: 'prompt', prompt: 'q' } }); s.limit().save();
+  s.rec('attachment', { attachment: { type: 'queued_command', commandMode: 'prompt', prompt: 'q' } }); 
+  s.result(s.use('AskUserQuestion', { questions: [{ question: 'a?' }] }), '"a?"="b"', { result: { answers: { 'a?': 'b' }, annotations: { 'a?': { notes: 'n' } } } }).result(s.use('ExitPlanMode', { plan: '1. a' }), 'ok').say('a or b?').ask('b'); s.rec('user', { isCompactSummary: true, message: { role: 'user', content: '## Pending\n- x' } });
+  const bg = s.use('Bash', { command: 'rm -rf b && npm test' }); s.result(bg, 'bg', { result: { backgroundTaskId: 'b' } }); s.rec('queue-operation', { content: `<task-notification><tool-use-id>${bg}</tool-use-id><summary>Background command "x" completed (exit code 0)</summary>` }); s.limit().save();
   const clean = [...s.lines], end = Date.now() + SECONDS * 1000; let n = 0;
   while (Date.now() < end) {
     const recs = clean.map((l) => JSON.parse(l)); for (let i = 1 + rnd(4); i > 0; i--) change(recs);
@@ -51,6 +53,7 @@ for (const v of [1, 2]) test(`scrambled OpenCode databases, layout v${v}`, { ski
   const w = world({ git: false }), { rnd, change } = scrambler(11 * v), project = { root: w.root, git: false, why: 'x' }, tables = v === 2 ? ['session_message', 'session_part'] : ['message', 'part'];
   w.write('a.js', 'one\n');
   const s = await opencode(w, { v }); s.ask('do it').say('Next I will test').shell('npm test', 0, '# fail 0').edit('a.js', 'one', 'two');
+  if (v === 2) { s.tool('question', { questions: [{ question: 'a?' }] }, { status: 'completed', metadata: { answers: [['b']] } }); s.tool('shell', { command: 'npm test' }, { status: 'completed', metadata: { status: 'running', shellID: 'q' } }); s.message('synthetic', { metadata: { source: 'shell', shellID: 'q', exit: 0, outputLength: 3 }, text: 'abc' }); s.message('compaction', { summary: '## Next Move\n- x' }); }
   const rows = tables.flatMap((t) => s.db.prepare(`SELECT rowid AS r, data FROM ${t}`).all().map((x) => ({ t, ...x }))), put = Object.fromEntries(tables.map((t) => [t, s.db.prepare(`UPDATE ${t} SET data=? WHERE rowid=?`)]));
   const end = Date.now() + SECONDS * 1000; let n = 0;
   while (Date.now() < end) {
